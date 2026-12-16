@@ -589,7 +589,7 @@ fn main() {
         solvers.iter().map(|s| s.0).collect::<Vec<_>>()
     );
     println!(
-        "| scenario | n/me/mi | solver | mode | ok | median µs | p99 µs | max µs | med iter | max |Δx| |"
+        "| scenario | n/me/mi | solver | mode | ok | median µs | p99 µs | max µs | med iter | max Δx |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|");
     let mut rows = Vec::new();
