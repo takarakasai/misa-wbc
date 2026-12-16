@@ -107,6 +107,19 @@ pub enum QpSolver {
     /// so a tick whose `H` and constraint matrix are unchanged reuses the
     /// factorisation and starts from the previous working set.
     Daqp,
+    /// ElastiQP dual active set (feature `elastiqp`; Morton et al. 2026):
+    /// inequalities are ℓ1-elastic with penalty `MISA_ELASTIQP_PENALTY`
+    /// (default 1e6), so a feasible problem gets the hard QP's solution and
+    /// an infeasible one the least-violating point, reported `Infeasible`.
+    Elastiqp,
+    /// PIQP proximal interior point, dense KKT (feature `piqp`).
+    Piqp,
+    /// PIQP on the nonzeros of the data, sparse LDLᵀ KKT (feature `piqp`).
+    PiqpSparse,
+    /// PIQP sparse with the multistage (block-tridiagonal) KKT solver
+    /// (feature `piqp`): for QPs whose variables are ordered stage by
+    /// stage, e.g. an uncondensed OCP from [`crate::ocp::to_qp`].
+    PiqpMultistage,
 }
 
 // ─── Public types ───────────────────────────────────────────────────────────
@@ -243,9 +256,41 @@ pub struct QpWorkspace {
         feature = "qpoases",
         feature = "osqp",
         feature = "hpipm",
-        feature = "daqp"
+        feature = "daqp",
+        feature = "elastiqp",
+        feature = "piqp"
     ))]
     native: NativeWorkspace,
+    #[cfg(feature = "daqp_multistage")]
+    ocp_daqp: OcpDaqpWorkspace,
+}
+
+/// DAQP multistage model kept between `ocp::solve_ocp_warm` calls.
+#[cfg(feature = "daqp_multistage")]
+#[derive(Debug, Default)]
+struct OcpDaqpWorkspace {
+    handle: usize,
+}
+#[cfg(feature = "daqp_multistage")]
+impl Clone for OcpDaqpWorkspace {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+#[cfg(feature = "daqp_multistage")]
+impl Drop for OcpDaqpWorkspace {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn misa_native_ocp_daqp_free(handle: usize);
+        }
+        unsafe { misa_native_ocp_daqp_free(self.handle) };
+    }
+}
+#[cfg(feature = "daqp_multistage")]
+impl QpWorkspace {
+    pub(crate) fn ocp_daqp_handle(&mut self) -> *mut usize {
+        &mut self.ocp_daqp.handle
+    }
 }
 
 #[cfg(any(
@@ -254,7 +299,9 @@ pub struct QpWorkspace {
     feature = "qpoases",
     feature = "osqp",
     feature = "hpipm",
-    feature = "daqp"
+    feature = "daqp",
+    feature = "elastiqp",
+    feature = "piqp"
 ))]
 #[derive(Debug, Default)]
 struct NativeWorkspace {
@@ -266,7 +313,9 @@ struct NativeWorkspace {
     feature = "qpoases",
     feature = "osqp",
     feature = "hpipm",
-    feature = "daqp"
+    feature = "daqp",
+    feature = "elastiqp",
+    feature = "piqp"
 ))]
 impl Clone for NativeWorkspace {
     fn clone(&self) -> Self {
@@ -279,7 +328,9 @@ impl Clone for NativeWorkspace {
     feature = "qpoases",
     feature = "osqp",
     feature = "hpipm",
-    feature = "daqp"
+    feature = "daqp",
+    feature = "elastiqp",
+    feature = "piqp"
 ))]
 impl Drop for NativeWorkspace {
     fn drop(&mut self) {
@@ -305,10 +356,16 @@ impl QpWorkspace {
             feature = "qpoases",
             feature = "osqp",
             feature = "hpipm",
-            feature = "daqp"
+            feature = "daqp",
+            feature = "elastiqp",
+            feature = "piqp"
         ))]
         {
             self.native = NativeWorkspace::default();
+        }
+        #[cfg(feature = "daqp_multistage")]
+        {
+            self.ocp_daqp = OcpDaqpWorkspace::default();
         }
     }
 }
@@ -443,7 +500,11 @@ fn solve_qp_impl(
         | QpSolver::Qpoases
         | QpSolver::Osqp
         | QpSolver::Hpipm
-        | QpSolver::Daqp => solve_qp_native(
+        | QpSolver::Daqp
+        | QpSolver::Elastiqp
+        | QpSolver::Piqp
+        | QpSolver::PiqpSparse
+        | QpSolver::PiqpMultistage => solve_qp_native(
             h_eff,
             c_eff,
             a_eq,
@@ -3681,7 +3742,9 @@ mod tests {
     feature = "qpoases",
     feature = "osqp",
     feature = "hpipm",
-    feature = "daqp"
+    feature = "daqp",
+    feature = "elastiqp",
+    feature = "piqp"
 ))]
 unsafe extern "C" {
     fn misa_native_qp(
@@ -3719,7 +3782,8 @@ fn solve_qp_native(
     ai: Option<&DMatrix<f64>>,
     bi: Option<&DVector<f64>>,
     config: &QpConfig,
-    mut workspace: Option<&mut QpWorkspace>,
+    // `mut` is unused when no native backend is built.
+    #[allow(unused_mut)] mut workspace: Option<&mut QpWorkspace>,
 ) -> QpSolution {
     let enabled = match config.solver {
         QpSolver::Proxqp => cfg!(feature = "proxqp"),
@@ -3728,6 +3792,8 @@ fn solve_qp_native(
         QpSolver::Osqp => cfg!(feature = "osqp"),
         QpSolver::Hpipm => cfg!(feature = "hpipm"),
         QpSolver::Daqp => cfg!(feature = "daqp"),
+        QpSolver::Elastiqp => cfg!(feature = "elastiqp"),
+        QpSolver::Piqp | QpSolver::PiqpSparse | QpSolver::PiqpMultistage => cfg!(feature = "piqp"),
         _ => false,
     };
     assert!(
@@ -3741,7 +3807,9 @@ fn solve_qp_native(
         feature = "qpoases",
         feature = "osqp",
         feature = "hpipm",
-        feature = "daqp"
+        feature = "daqp",
+        feature = "elastiqp",
+        feature = "piqp"
     ))]
     {
         let n = h.nrows();
@@ -3817,6 +3885,10 @@ fn solve_qp_native(
             QpSolver::Osqp => 3,
             QpSolver::Hpipm => 4,
             QpSolver::Daqp => 5,
+            QpSolver::Elastiqp => 6,
+            QpSolver::Piqp => 7,
+            QpSolver::PiqpSparse => 8,
+            QpSolver::PiqpMultistage => 9,
             _ => unreachable!(),
         };
         let mut x = DVector::zeros(n);
@@ -3905,7 +3977,9 @@ fn solve_qp_native(
         feature = "qpoases",
         feature = "osqp",
         feature = "hpipm",
-        feature = "daqp"
+        feature = "daqp",
+        feature = "elastiqp",
+        feature = "piqp"
     )))]
     {
         let _ = (h, c, ae, be, ai, bi, workspace);
@@ -3921,7 +3995,9 @@ fn solve_qp_native(
         feature = "qpoases",
         feature = "osqp",
         feature = "hpipm",
-        feature = "daqp"
+        feature = "daqp",
+        feature = "elastiqp",
+        feature = "piqp"
     )
 ))]
 mod native_tests {
@@ -3940,6 +4016,14 @@ mod native_tests {
         v.push(QpSolver::Hpipm);
         #[cfg(feature = "daqp")]
         v.push(QpSolver::Daqp);
+        #[cfg(feature = "elastiqp")]
+        v.push(QpSolver::Elastiqp);
+        #[cfg(feature = "piqp")]
+        v.extend([
+            QpSolver::Piqp,
+            QpSolver::PiqpSparse,
+            QpSolver::PiqpMultistage,
+        ]);
         v
     }
     #[test]
@@ -4235,7 +4319,14 @@ mod native_tests {
                 used,
                 matches!(
                     solver,
-                    QpSolver::Proxqp | QpSolver::Qpoases | QpSolver::Osqp | QpSolver::Daqp
+                    QpSolver::Proxqp
+                        | QpSolver::Qpoases
+                        | QpSolver::Osqp
+                        | QpSolver::Daqp
+                        | QpSolver::Elastiqp
+                        | QpSolver::Piqp
+                        | QpSolver::PiqpSparse
+                        | QpSolver::PiqpMultistage
                 )
             );
             ws.clear();
