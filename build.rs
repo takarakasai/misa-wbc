@@ -80,6 +80,11 @@ fn main() {
                 b.include(root.join("piqp/include"))
                     .include(root.join("install/include"))
                     .define("PIQP_HAS_BLASFEO", None)
+                    // setup.sh builds libpiqp with BUILD_WITH_EIGEN_MAX_ALIGN_BYTES
+                    // so its Eigen ABI does not depend on the compiler's default
+                    // -march (x86-64-v3 toolchains otherwise pick 32-byte align).
+                    // Every Eigen user in this crate is in this one cc build.
+                    .define("EIGEN_MAX_ALIGN_BYTES", "64")
                     .define("PIQP_WITH_TEMPLATE_INSTANTIATION", None);
             }
             _ => unreachable!(),
