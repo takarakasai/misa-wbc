@@ -1,14 +1,15 @@
 # Native QP adapters
 
 Run `bash native/setup.sh` (from this crate's root). This fetches
-fixed Git revisions and builds OSQP, HPIPM and BLASFEO beneath
+fixed Git revisions (ProxSuite, Eiquadprog, qpOASES, OSQP, HPIPM, BLASFEO,
+DAQP) and builds OSQP, HPIPM and BLASFEO beneath
 `/tmp/articara-native-qp`. Override with `MISA_QP_NATIVE_ROOT` both when running
 setup and Cargo. Requires Git, CMake, a C++17 compiler and Eigen 3 headers
 (`/usr/include/eigen3`; validated with system Eigen 3.4.0). Setup does not modify system installations. Dependency
 licenses remain in each checkout; deployment must retain their notices
 (including LGPL obligations for qpOASES).
 
-Features are `proxqp`, `eiquadprog`, `qpoases`, `osqp`, `hpipm`, and the aggregate
+Features are `proxqp`, `eiquadprog`, `qpoases`, `osqp`, `hpipm`, `daqp`, and the aggregate
 `native-all`. No native dependency is built or linked with default features.
 Example validation from the root:
 
@@ -27,9 +28,24 @@ OSQP matrix/factorization state. Matrix-value updates are supported. `clear()`
 destroys the native context. Dimension/backend changes rebuild it. Callers must
 clear when contact IDs or row meanings change despite identical dimensions.
 Cloning a workspace clones the primal/dual seeds but creates a fresh native
-context. Eiquadprog and HPIPM currently perform cold solves. HPIPM's separate
+context. DAQP (v0.12.1; Arnström, Bemporad & Axehill, IEEE TAC 2022) keeps a
+persistent model in the workspace: when `H` and the stacked constraint matrix
+are unchanged it updates only the linear term and bounds and starts from the
+previous working set (the MPC case); a changed `H` or constraint matrix forms
+a new LDP, which clears the working set. Its sources are compiled by
+`build.rs` (no CMake step; the BLASFEO-based multistage solver is left out).
+Eiquadprog and HPIPM currently perform cold solves. HPIPM's separate
 `ocp::solve_ocp` directly uses its OCP interface and classical Riccati recursion;
 it also performs cold solves.
+
+qpOASES options come from `MISA_QPOASES_OPTIONS` at run time: `reliable`
+(default, unchanged behaviour), `default` or `mpc`. The preset changes the
+measured speed by an order of magnitude or more, so benchmarks must state it.
+
+`examples/solver_bench.rs` runs every built backend on the same WBC, MPC and
+random QP sequences (cold and warm) and reports success rate under the
+independent `qp_check` residuals, median / p99 / max time, iterations and the
+deviation from the reference backend.
 
 Timing diagnostics separate conversion, setup, update and solve. qpOASES
 `init`/`hotstart` combine internal setup/update with solving, so that combined

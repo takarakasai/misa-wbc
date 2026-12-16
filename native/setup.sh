@@ -11,6 +11,7 @@ fetch eiquadprog https://github.com/stack-of-tasks/eiquadprog.git ec402b4dbcce32
 fetch qpoases https://github.com/coin-or/qpOASES.git 51d3fbea30142d3acbf40cf7a1c519efc27ea67b
 fetch osqp https://github.com/osqp/osqp.git 0dd00a578cf1c2691c5c379965d504c75bf6cfad
 fetch hpipm https://github.com/giaf/hpipm.git bad1123a96136fce3cdd8bbcbe24b853d012b840
+fetch daqp https://github.com/darnstrom/daqp.git 08b456a40387969999c977dc51a6b4cbf4569deb # v0.12.1
 fetch blasfeo https://github.com/giaf/blasfeo.git 60493284741b3e4e5b0bf25155221d4b5f0b2232
 git -C "$root/osqp" submodule update --init --recursive
 mkdir -p "$root/generated/proxsuite" "$root/generated/eiquadprog"

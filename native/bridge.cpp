@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <Eigen/Dense>
 #include <chrono>
 #include <vector>
@@ -25,6 +26,20 @@ extern "C" {
 #include <hpipm_d_dense_qp_ipm.h>
 }
 #endif
+#ifdef MISA_DAQP
+extern "C" {
+#include <daqp/include/api.h>
+#include <daqp/include/utils.h>
+}
+#include <cstdlib>
+// Persistent DAQP model. DAQP keeps pointers into the problem data, so the
+// data is owned here and overwritten in place on each tick.
+struct DaqpState {
+  DAQPWorkspace work{}; DAQPSettings settings{}; DAQPProblem qp{};
+  std::vector<double> h,f,a,bu,bl; std::vector<int> sense; bool ready=false;
+  ~DaqpState(){if(ready){work.settings=nullptr;free_daqp_workspace(&work);free_daqp_ldp(&work);}}
+};
+#endif
 using Mat = Eigen::MatrixXd;
 using Vec = Eigen::VectorXd;
 using Clock = std::chrono::steady_clock;
@@ -41,6 +56,9 @@ struct NativeContext {
 #ifdef MISA_OSQP
  OSQPWorkspace* osqp=nullptr;
  ~NativeContext(){if(osqp)osqp_cleanup(osqp);}
+#endif
+#ifdef MISA_DAQP
+ std::unique_ptr<DaqpState> daqp;
 #endif
 };
 extern "C" void misa_native_free(uintptr_t context) noexcept {delete reinterpret_cast<NativeContext*>(context);}
@@ -87,7 +105,9 @@ extern "C" int misa_native_qp(int backend,int n,int me,int mi,const double* hp,c
       using namespace qpOASES;
       Eigen::Matrix<double,Eigen::Dynamic,Eigen::Dynamic,Eigen::RowMajor> hr=H, ar(me+mi,n); ar.topRows(me)=A; ar.bottomRows(mi)=C;
       Vec lo(me+mi),up(me+mi); lo.head(me)=b;lo.tail(mi).setConstant(-INFTY); up.head(me)=b;up.tail(mi)=u;
-      bool reused=bool(ctx->qpo);if(!reused)ctx->qpo=std::make_unique<SQProblem>(n,me+mi);auto &qp=*ctx->qpo;times[4]=reused?1:0; Options opt;opt.setToReliable();opt.printLevel=PL_NONE;opt.terminationTolerance=std::min(ftol,otol);opt.boundTolerance=ftol;qp.setOptions(opt);
+      bool reused=bool(ctx->qpo);if(!reused)ctx->qpo=std::make_unique<SQProblem>(n,me+mi);auto &qp=*ctx->qpo;times[4]=reused?1:0; Options opt;
+      // Preset from MISA_QPOASES_OPTIONS: reliable (default, the original setting), default or mpc.
+      {static const char* preset=std::getenv("MISA_QPOASES_OPTIONS");if(preset&&!std::strcmp(preset,"mpc"))opt.setToMPC();else if(preset&&!std::strcmp(preset,"default"))opt.setToDefault();else opt.setToReliable();}opt.printLevel=PL_NONE;opt.terminationTolerance=std::min(ftol,otol);opt.boundTolerance=ftol;qp.setOptions(opt);
       int_t nw=max_iter;times[1]=ns(t);t=Clock::now();
       auto status=reused?qp.hotstart(hr.data(),g.data(),ar.data(),nullptr,nullptr,lo.data(),up.data(),nw):qp.init(hr.data(),g.data(),ar.data(),nullptr,nullptr,lo.data(),up.data(),nw); times[3]=ns(t);
       ctx->old_h=std::move(hr);ctx->old_a=std::move(ar);
@@ -122,6 +142,51 @@ extern "C" int misa_native_qp(int backend,int n,int me,int mi,const double* hp,c
       d_dense_qp_ipm_arg arg;std::vector<char> am(d_dense_qp_ipm_arg_memsize(&dim));d_dense_qp_ipm_arg_create(&dim,&arg,am.data());d_dense_qp_ipm_arg_set_default(ROBUST,&arg);d_dense_qp_ipm_arg_set_iter_max(&max_iter,&arg);d_dense_qp_ipm_arg_set_tol_stat(&otol,&arg);d_dense_qp_ipm_arg_set_tol_eq(&ftol,&arg);d_dense_qp_ipm_arg_set_tol_ineq(&ftol,&arg);d_dense_qp_ipm_arg_set_tol_comp(&otol,&arg);
       d_dense_qp_ipm_ws ws;std::vector<char> wm(d_dense_qp_ipm_ws_memsize(&dim,&arg));d_dense_qp_ipm_ws_create(&dim,&arg,&ws,wm.data());times[1]=ns(t);t=Clock::now();d_dense_qp_ipm_solve(&qp,&sol,&arg,&ws);times[3]=ns(t);
       d_dense_qp_sol_get_v(&sol,xp);d_dense_qp_sol_get_pi(&sol,yp);y=-y;d_dense_qp_sol_get_lam_ug(&sol,zp);d_dense_qp_ipm_get_status(&ws,raw);d_dense_qp_ipm_get_iter(&ws,iterations);return *raw==0?0:*raw==1?1:3;
+    }
+#endif
+#ifdef MISA_DAQP
+    if(backend==5) {
+      // min 1/2 x'Hx + g'x  s.t.  bl <= [A; C] x <= bu, equality rows immutable-active.
+      // DAQP takes row-major H and A; its multipliers are positive at an upper bound,
+      // which is this bridge's sign for both y and z.
+      int m=me+mi;
+      std::vector<double> h(size_t(n)*n),a(size_t(m)*n),bu(m),bl(m); std::vector<int> sense(m,0);
+      for(int i=0;i<n;++i)for(int j=0;j<n;++j)h[size_t(i)*n+j]=H(i,j);
+      for(int i=0;i<m;++i){for(int j=0;j<n;++j)a[size_t(i)*n+j]=i<me?A(i,j):C(i-me,j);
+        if(i<me){bu[i]=bl[i]=b[i];sense[i]=DAQP_ACTIVE|DAQP_IMMUTABLE;}else{bu[i]=u[i-me];bl[i]=-DAQP_INF;}}
+      std::vector<double> lam(m);DAQPResult res{};res.x=xp;res.lam=lam.data();
+      auto apply=[&](DAQPSettings& st){daqp_default_settings(&st);st.primal_tol=ftol;st.iter_limit=max_iter;};
+      if(!handle){
+        DAQPSettings st;apply(st);
+        DAQPProblem qp{n,m,0,h.data(),g.data(),a.data(),bu.data(),bl.data(),sense.data(),nullptr,0,0};
+        times[1]=ns(t);t=Clock::now();daqp_quadprog(&res,&qp,&st);times[3]=ns(t);
+      } else {
+        auto &st=ctx->daqp;bool reused=st&&st->ready;times[4]=reused?1:0;
+        if(reused){
+          int mask=DAQP_UPDATE_v|DAQP_UPDATE_d;
+          if(h!=st->h){mask|=DAQP_UPDATE_Rinv;std::copy(h.begin(),h.end(),st->h.begin());}
+          if(a!=st->a){mask|=DAQP_UPDATE_M;std::copy(a.begin(),a.end(),st->a.begin());}
+          std::copy(g.data(),g.data()+n,st->f.begin());std::copy(bu.begin(),bu.end(),st->bu.begin());std::copy(bl.begin(),bl.end(),st->bl.begin());
+          // A new LDP clears DAQP's working set; keep its constraint states (equalities stay immutable).
+          if(mask&(DAQP_UPDATE_Rinv|DAQP_UPDATE_M)){st->qp.sense=st->work.sense;mask|=DAQP_UPDATE_sense;}
+          apply(st->settings);
+          int flag=daqp_update_ldp(mask,&st->work,&st->qp);times[2]=ns(t);
+          if(flag<0){ctx->daqp.reset();*raw=flag;*iterations=0;x.setZero();y.setZero();z.setZero();return flag==DAQP_EXIT_INFEASIBLE?2:3;}
+        } else {
+          st=std::make_unique<DaqpState>();st->h=h;st->f.assign(g.data(),g.data()+n);st->a=a;st->bu=bu;st->bl=bl;st->sense=sense;
+          apply(st->settings);st->work.settings=&st->settings;
+          st->qp=DAQPProblem{n,m,0,st->h.data(),st->f.data(),st->a.data(),st->bu.data(),st->bl.data(),st->sense.data(),nullptr,0,0};
+          int flag=setup_daqp(&st->qp,&st->work,nullptr);times[1]=ns(t);
+          if(flag<0){st.reset();*raw=flag;*iterations=0;x.setZero();y.setZero();z.setZero();return flag==DAQP_EXIT_INFEASIBLE?2:3;}
+          st->ready=true;
+        }
+        t=Clock::now();daqp_solve(&res,&st->work);times[3]=ns(t);
+      }
+      y=Eigen::Map<Vec>(lam.data(),me);z=Eigen::Map<Vec>(lam.data()+me,mi);
+      *raw=res.exitflag;*iterations=res.iter;
+      int code=res.exitflag==DAQP_EXIT_OPTIMAL?0:res.exitflag==DAQP_EXIT_ITERLIMIT?1:res.exitflag==DAQP_EXIT_INFEASIBLE?2:3;
+      if(code!=0 && handle) ctx->daqp.reset();
+      return code;
     }
 #endif
     *raw=-999;return 3;

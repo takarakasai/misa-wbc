@@ -30,7 +30,9 @@ eiquadprog = []
 qpoases = []
 osqp = []
 hpipm = []
-native-all = ["proxqp", "eiquadprog", "qpoases", "osqp", "hpipm"]
+# DAQP (Arnström et al. 2022) dual active set; see native/README.md.
+daqp = []
+native-all = ["proxqp", "eiquadprog", "qpoases", "osqp", "hpipm", "daqp"]
 
 [build-dependencies]
 cc = "1.2"
