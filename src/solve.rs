@@ -664,6 +664,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "clarabel")]
     #[test]
     fn checked_solver_validates_configuration_and_accepts_known_solution() {
         for strategy in [HqpStrategy::NullSpace, HqpStrategy::ForceBudgetCascade] {

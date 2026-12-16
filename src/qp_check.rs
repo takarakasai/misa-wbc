@@ -190,7 +190,8 @@ mod tests {
 #[cfg(test)]
 mod degenerate_tests {
     use super::*;
-    use crate::qp::{QpConfig, QpSolver, solve_qp};
+    use crate::qp::{QpConfig, solve_qp};
+    #[cfg(feature = "clarabel")]
     #[test]
     fn dependent_rows_and_zero_load() {
         let h = DMatrix::identity(2, 2);
@@ -198,7 +199,7 @@ mod degenerate_tests {
         let a = DMatrix::from_row_slice(3, 2, &[1., 0., 2., 0., 0., 1.]);
         let b = DVector::zeros(3);
         let cfg = QpConfig {
-            solver: QpSolver::Clarabel,
+            solver: crate::qp::QpSolver::Clarabel,
             feasibility_tol: 1e-9,
             ..Default::default()
         };
