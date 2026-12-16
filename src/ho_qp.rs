@@ -772,7 +772,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// These snapshots run the HoQP inner QPs on its default Clarabel backend.
+#[cfg(all(test, feature = "clarabel"))]
 mod snapshot_tests {
     use super::*;
     #[test]

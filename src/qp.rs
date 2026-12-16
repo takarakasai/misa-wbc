@@ -2240,7 +2240,11 @@ mod tests {
         // x0 <= 10 : never active
         let a_iq = DMatrix::from_row_slice(1, 2, &[1.0, 0.0]);
         let b_iq = DVector::from_vec(vec![10.0]);
-        for solver in [QpSolver::ActiveSet, QpSolver::Clarabel] {
+        let mut solvers = vec![QpSolver::ActiveSet];
+        if cfg!(feature = "clarabel") {
+            solvers.push(QpSolver::Clarabel);
+        }
+        for solver in solvers {
             let cfg = QpConfig {
                 solver,
                 ..Default::default()

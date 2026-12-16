@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="${MISA_QP_NATIVE_ROOT:-/tmp/articara-native-qp}"
+# CMake >= 4 rejects cmake_minimum_required(< 3.5), which the pinned OSQP uses.
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 mkdir -p "$root"
 fetch() {
   if [ ! -d "$root/$1/.git" ]; then git clone "$2" "$root/$1"; fi
