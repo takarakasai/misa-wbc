@@ -29,7 +29,7 @@ jobs:
         run: bash native/setup.sh
       - name: Check (all targets, all features)
         run: cargo check --all-targets --all-features
-      - name: Test (all features: clarabel + native solvers)
+      - name: Test (all features, clarabel + native solvers)
         run: cargo test --all-features
       # The qp module is usable stand-alone (built-in active-set solver,
       # no Clarabel). Make sure that build path stays green — the HoQP
