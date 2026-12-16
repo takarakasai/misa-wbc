@@ -619,6 +619,20 @@ fn solve_qp_active_set(
         cold_start(n, &ae, &be, &ai, &bi, x0, config)
     };
 
+    // Phase-1 when the start point is not feasible (a cold start with
+    // inequalities only starts at x = 0; a caller's x0 may violate the
+    // equalities): find a feasible point first, or prove there is none.
+    let mut phase1_iters = 0;
+    if !warm && !is_feasible(&x, &ae, &be, &ai, &bi, config) {
+        match phase1(&x, &ae, &be, &ai, &bi, config) {
+            Some((xf, it)) => {
+                x = xf;
+                phase1_iters = it;
+            }
+            None => return fail(n, m_eq, m_iq, QpStatus::Infeasible),
+        }
+    }
+
     // Verify feasibility (guards both start paths).
     if m_eq > 0 {
         let residual = (&ae * &x - &be).norm();
@@ -703,7 +717,7 @@ fn solve_qp_active_set(
                     );
                 }
                 stash(workspace.as_deref_mut(), &x, &ws_idx);
-                return optimal(x, h, c, lam_eq, lam_iq, iter);
+                return optimal(x, h, c, lam_eq, lam_iq, phase1_iters + iter);
             }
             let (alpha, blocking) = step_length(&x, &p, &ai, &bi, &in_ws, config);
             x += alpha * &p;
@@ -774,7 +788,7 @@ fn solve_qp_active_set(
                             );
                         }
                         stash(workspace.as_deref_mut(), &x, &ws_idx);
-                        return optimal(x, h, c, lam_eq, lam_iq, iter);
+                        return optimal(x, h, c, lam_eq, lam_iq, phase1_iters + iter);
                     }
                     Some(k) => {
                         fac.remove(m_eq + k);
@@ -800,7 +814,15 @@ fn solve_qp_active_set(
                         ws_idx.pop();
                     } else {
                         stash(workspace.as_deref_mut(), &x, &ws_idx);
-                        return make_sol(x, h, c, lam_eq, lam_iq, QpStatus::NumericalFailure, iter);
+                        return make_sol(
+                            x,
+                            h,
+                            c,
+                            lam_eq,
+                            lam_iq,
+                            QpStatus::NumericalFailure,
+                            phase1_iters + iter,
+                        );
                     }
                 }
             }
@@ -1242,6 +1264,109 @@ fn step_length(
 
 /// Row-vector · column-vector dot product (avoids nalgebra shape mismatch).
 #[inline]
+/// Whether `x` satisfies the equalities and inequalities (the same
+/// tests as the start-point verification in the active-set solver).
+fn is_feasible(
+    x: &DVector<f64>,
+    ae: &DMatrix<f64>,
+    be: &DVector<f64>,
+    ai: &DMatrix<f64>,
+    bi: &DVector<f64>,
+    config: &QpConfig,
+) -> bool {
+    (ae.nrows() == 0 || (ae * x - be).norm() <= config.feasibility_tol * (1.0 + be.norm().max(1.0)))
+        && (0..ai.nrows()).all(|i| row_dot(ai, i, x) <= bi[i] + config.feasibility_tol)
+}
+
+/// Phase-1 for the active-set solver: a feasible point of
+/// `Ae x = be, Ai x ≤ bi`, or `None` if there is none.
+///
+/// `x` is first moved onto the equality manifold (least-norm correction),
+/// then the auxiliary QP over `(x, t)`
+///
+/// ```text
+/// min  t + (ε/2)(‖x − x_e‖² + t²)   s.t.  Ae x = be,  Ai x − t ≤ bi,  t ≥ 0
+/// ```
+///
+/// is solved by the same active-set method from `(x_e, max violation)`,
+/// which is feasible by construction. The small proximal term makes the
+/// Hessian positive definite; its multipliers are O(ε), below the unit
+/// cost of `t`, so `t* = 0` exactly whenever the original set is
+/// non-empty. Returns the point and the auxiliary iterations.
+fn phase1(
+    x: &DVector<f64>,
+    ae: &DMatrix<f64>,
+    be: &DVector<f64>,
+    ai: &DMatrix<f64>,
+    bi: &DVector<f64>,
+    config: &QpConfig,
+) -> Option<(DVector<f64>, usize)> {
+    let n = x.len();
+    let (m_eq, m_iq) = (ae.nrows(), ai.nrows());
+    let mut xe = x.clone();
+    if m_eq > 0 {
+        let r = ae * &xe - be;
+        let y = (ae * ae.transpose()).lu().solve(&r)?;
+        xe -= ae.transpose() * y;
+    }
+    let viol = (0..m_iq)
+        .map(|i| row_dot(ai, i, &xe) - bi[i])
+        .fold(0.0_f64, f64::max);
+    if viol <= config.feasibility_tol && is_feasible(&xe, ae, be, ai, bi, config) {
+        return Some((xe, 0));
+    }
+
+    let mut ai1 = DMatrix::zeros(m_iq + 1, n + 1);
+    ai1.view_mut((0, 0), (m_iq, n)).copy_from(ai);
+    for i in 0..m_iq {
+        ai1[(i, n)] = -1.0;
+    }
+    ai1[(m_iq, n)] = -1.0;
+    let mut bi1 = DVector::zeros(m_iq + 1);
+    bi1.rows_mut(0, m_iq).copy_from(bi);
+    let mut z0 = DVector::zeros(n + 1);
+    z0.rows_mut(0, n).copy_from(&xe);
+    z0[n] = viol.max(0.0);
+
+    let mut ae1 = DMatrix::zeros(m_eq, n + 1);
+    ae1.view_mut((0, 0), (m_eq, n)).copy_from(ae);
+    let cfg1 = QpConfig {
+        solver: QpSolver::ActiveSet,
+        prox_weight: 0.0,
+        ..config.clone()
+    };
+    // ε must keep the proximal multipliers (~ ε·‖x − x_e‖·‖Ai‖) below the
+    // unit cost of t, yet not be so small that the steps (~1/ε) lose
+    // precision: 1e-8 measurably stalls on a condensed MPC (‖Ai‖ ~ 1e4),
+    // 1e-4 solves it. A smaller ε is tried only if the first leaves t > 0.
+    let mut iters = 0;
+    for eps in [1e-4, 1e-7] {
+        let h1 = DMatrix::identity(n + 1, n + 1) * eps;
+        let mut c1 = DVector::zeros(n + 1);
+        c1.rows_mut(0, n).copy_from(&(-eps * &xe));
+        c1[n] = 1.0;
+        let sol = solve_qp_active_set(
+            &h1,
+            &c1,
+            (m_eq > 0).then_some(&ae1),
+            (m_eq > 0).then_some(be),
+            Some(&ai1),
+            Some(&bi1),
+            Some(&z0),
+            &cfg1,
+            None,
+        );
+        iters += sol.iterations;
+        if matches!(sol.status, QpStatus::Optimal | QpStatus::MaxIterations) {
+            let xf = sol.x.rows(0, n).into_owned();
+            if is_feasible(&xf, ae, be, ai, bi, config) {
+                return Some((xf, iters));
+            }
+        }
+    }
+    None
+}
+
 fn row_dot(mat: &DMatrix<f64>, row: usize, v: &DVector<f64>) -> f64 {
     let n = v.nrows();
     let mut s = 0.0;
@@ -2038,15 +2163,11 @@ fn dense_to_csc_full(m: &DMatrix<f64>) -> clarabel::algebra::CscMatrix<f64> {
 #[cfg(test)]
 mod tests {
 
-    /// BUG (found 2026-09-25): the active-set solver returns `Infeasible` on a
-    /// feasible equality-constrained problem when the warm start `x0` does not
-    /// satisfy the equalities. Clarabel solves it either way.
-    ///
-    /// This is not academic: `wrench_mpc` builds its `initial` from the
-    /// vertical-force schedule alone, so any equality added to that problem is
-    /// violated by the warm start and the whole solve is reported infeasible.
-    /// Until it is fixed, callers passing equalities must pass `x0 = None` (or
-    /// a point that satisfies them).
+    /// Fixed 2026-12-16 by the Phase-1 (`phase1`): the active-set solver
+    /// used to return `Infeasible` on a feasible equality-constrained
+    /// problem when the warm start `x0` did not satisfy the equalities
+    /// (found 2026-09-25; `wrench_mpc::solve_dense` drops its `initial`
+    /// when there are equalities to work around it).
     ///
     /// min |x|^2 s.t. x0 + x1 = 1, with a slack inequality. Answer: (0.5, 0.5).
     #[test]
@@ -2059,29 +2180,110 @@ mod tests {
         let a_iq = DMatrix::from_row_slice(1, 2, &[1.0, 0.0]);
         let b_iq = DVector::from_vec(vec![10.0]);
         for solver in [QpSolver::ActiveSet, QpSolver::Clarabel] {
-            let cfg = QpConfig { solver, ..Default::default() };
-            let sol = solve_qp(&h, &c, Some(&a_eq), Some(&b_eq), Some(&a_iq), Some(&b_iq), None, &cfg);
+            let cfg = QpConfig {
+                solver,
+                ..Default::default()
+            };
+            let sol = solve_qp(
+                &h,
+                &c,
+                Some(&a_eq),
+                Some(&b_eq),
+                Some(&a_iq),
+                Some(&b_iq),
+                None,
+                &cfg,
+            );
             // Now with a warm start that VIOLATES the equality, which is what
             // the MPC does (its `initial` is built from the fz schedule only).
             let x0 = DVector::from_vec(vec![5.0, 5.0]);
-            let s2 = solve_qp(&h, &c, Some(&a_eq), Some(&b_eq), Some(&a_iq), Some(&b_iq), Some(&x0), &cfg);
-            if solver == QpSolver::ActiveSet {
-                // Known bug, documented above; assert the CURRENT behaviour so
-                // the day it is fixed this test fails and says so.
-                assert_eq!(
-                    s2.status,
-                    QpStatus::Infeasible,
-                    "active set now handles a violating warm start -- remove the \
-                     workaround in wrench_mpc::solve_dense"
-                );
-            } else {
-                assert_eq!(s2.status, QpStatus::Optimal, "{solver:?}");
-                assert!((s2.x[0] - 0.5).abs() < 1e-6);
-            }
+            let s2 = solve_qp(
+                &h,
+                &c,
+                Some(&a_eq),
+                Some(&b_eq),
+                Some(&a_iq),
+                Some(&b_iq),
+                Some(&x0),
+                &cfg,
+            );
+            assert_eq!(s2.status, QpStatus::Optimal, "{solver:?}");
+            assert!((s2.x[0] - 0.5).abs() < 1e-6, "{solver:?}");
             assert_eq!(sol.status, QpStatus::Optimal, "{solver:?}");
-            assert!((sol.x[0] - 0.5).abs() < 1e-6 && (sol.x[1] - 0.5).abs() < 1e-6, "{solver:?}");
+            assert!(
+                (sol.x[0] - 0.5).abs() < 1e-6 && (sol.x[1] - 0.5).abs() < 1e-6,
+                "{solver:?}"
+            );
         }
     }
+    /// Phase-1: an inequality-only problem whose cold start x = 0 is
+    /// infeasible (the condensed-MPC shape: a box that excludes the
+    /// origin) must be solved, not reported infeasible.
+    #[test]
+    fn phase1_inequality_only_with_infeasible_origin() {
+        // min |x - (3, -1)|^2  s.t.  1 <= x0 <= 2,  0.5 <= x1 <= 1,  x0 + x1 <= 2.6
+        let h = DMatrix::identity(2, 2) * 2.0;
+        let c = DVector::from_vec(vec![-6.0, 2.0]);
+        let a_iq = DMatrix::from_row_slice(5, 2, &[1., 0., -1., 0., 0., 1., 0., -1., 1., 1.]);
+        let b_iq = DVector::from_vec(vec![2.0, -1.0, 1.0, -0.5, 2.6]);
+        let mut ws = QpWorkspace::new();
+        for warm in [false, true, true] {
+            let cfg = QpConfig::default();
+            let sol = if warm {
+                solve_qp_warm(
+                    &h,
+                    &c,
+                    None,
+                    None,
+                    Some(&a_iq),
+                    Some(&b_iq),
+                    None,
+                    &cfg,
+                    &mut ws,
+                )
+            } else {
+                solve_qp(&h, &c, None, None, Some(&a_iq), Some(&b_iq), None, &cfg)
+            };
+            assert_eq!(sol.status, QpStatus::Optimal, "{sol:?}");
+            assert!(
+                (sol.x[0] - 2.0).abs() < 1e-8 && (sol.x[1] - 0.5).abs() < 1e-8,
+                "{sol:?}"
+            );
+            let r = crate::qp_check::check(&h, &c, None, Some((&a_iq, &b_iq)), &sol);
+            assert!(r.accepted(1e-8), "{r:?}");
+        }
+    }
+
+    /// Phase-1 still reports a genuinely empty feasible set, with and
+    /// without equalities.
+    #[test]
+    fn phase1_detects_infeasible() {
+        let h = DMatrix::identity(2, 2);
+        let c = DVector::zeros(2);
+        // x0 >= 1 and x0 <= 0
+        let a_iq = DMatrix::from_row_slice(2, 2, &[-1., 0., 1., 0.]);
+        let b_iq = DVector::from_vec(vec![-1.0, 0.0]);
+        let cfg = QpConfig::default();
+        let s = solve_qp(&h, &c, None, None, Some(&a_iq), Some(&b_iq), None, &cfg);
+        assert_eq!(s.status, QpStatus::Infeasible, "{s:?}");
+        // x0 + x1 = 3 with x0 <= 1, x1 <= 1
+        let a_eq = DMatrix::from_row_slice(1, 2, &[1., 1.]);
+        let b_eq = DVector::from_vec(vec![3.0]);
+        let a_iq = DMatrix::identity(2, 2);
+        let b_iq = DVector::from_vec(vec![1.0, 1.0]);
+        let s = solve_qp(
+            &h,
+            &c,
+            Some(&a_eq),
+            Some(&b_eq),
+            Some(&a_iq),
+            Some(&b_iq),
+            None,
+            &cfg,
+        );
+        assert_eq!(s.status, QpStatus::Infeasible, "{s:?}");
+    }
+
     #[cfg(feature = "clarabel")]
     #[test]
     fn clarabel_absolute_gap_calibrates_large_objective_without_changing_default() {
