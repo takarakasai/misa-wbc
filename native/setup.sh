@@ -12,6 +12,8 @@ fetch qpoases https://github.com/coin-or/qpOASES.git 51d3fbea30142d3acbf40cf7a1c
 fetch osqp https://github.com/osqp/osqp.git 0dd00a578cf1c2691c5c379965d504c75bf6cfad
 fetch hpipm https://github.com/giaf/hpipm.git bad1123a96136fce3cdd8bbcbe24b853d012b840
 fetch daqp https://github.com/darnstrom/daqp.git 08b456a40387969999c977dc51a6b4cbf4569deb # v0.12.1
+fetch elastiqp https://github.com/StanfordASL/elastiqp.git e1ad2a6200414f7fd2c147e96880b8f48b59dd1a # v0.2.1
+fetch piqp https://github.com/PREDICT-EPFL/piqp.git 27bfe3a9aa98c6a281ccd43f8745cc7c7bdfb442 # v0.8.2
 fetch blasfeo https://github.com/giaf/blasfeo.git 60493284741b3e4e5b0bf25155221d4b5f0b2232
 git -C "$root/osqp" submodule update --init --recursive
 mkdir -p "$root/generated/proxsuite" "$root/generated/eiquadprog"
@@ -34,3 +36,5 @@ cmake --install "$root/blasfeo/build"
 cmake -S "$root/hpipm" -B "$root/hpipm/build" -DCMAKE_BUILD_TYPE=Release -DTARGET=GENERIC -DBUILD_SHARED_LIBS=OFF -DBLASFEO_PATH="$root/install" -DCMAKE_INSTALL_PREFIX="$root/install"
 cmake --build "$root/hpipm/build" --parallel 2
 cmake --install "$root/hpipm/build"
+cmake -S "$root/piqp" -B "$root/piqp/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_BLASFEO=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_C_INTERFACE=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -Dblasfeo_DIR="$root/install"
+cmake --build "$root/piqp/build" --parallel 2
