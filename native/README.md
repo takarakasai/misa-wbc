@@ -2,14 +2,15 @@
 
 Run `bash native/setup.sh` (from this crate's root). This fetches
 fixed Git revisions (ProxSuite, Eiquadprog, qpOASES, OSQP, HPIPM, BLASFEO,
-DAQP) and builds OSQP, HPIPM and BLASFEO beneath
+DAQP, ElastiQP, PIQP) and builds OSQP, HPIPM, BLASFEO and PIQP beneath
 `/tmp/articara-native-qp`. Override with `MISA_QP_NATIVE_ROOT` both when running
 setup and Cargo. Requires Git, CMake, a C++17 compiler and Eigen 3 headers
 (`/usr/include/eigen3`; validated with system Eigen 3.4.0). Setup does not modify system installations. Dependency
 licenses remain in each checkout; deployment must retain their notices
 (including LGPL obligations for qpOASES).
 
-Features are `proxqp`, `eiquadprog`, `qpoases`, `osqp`, `hpipm`, `daqp`, and the aggregate
+Features are `proxqp`, `eiquadprog`, `qpoases`, `osqp`, `hpipm`, `daqp`,
+`daqp_multistage`, `elastiqp`, `piqp`, and the aggregate
 `native-all`. No native dependency is built or linked with default features.
 Example validation from the root:
 
@@ -34,6 +35,22 @@ are unchanged it updates only the linear term and bounds and starts from the
 previous working set (the MPC case); a changed `H` or constraint matrix forms
 a new LDP, which clears the working set. Its sources are compiled by
 `build.rs` (no CMake step; the BLASFEO-based multistage solver is left out).
+ElastiQP (v0.2.1; Morton et al. 2026) relaxes every inequality with an ℓ1
+penalty (`MISA_ELASTIQP_PENALTY`, default 1e6): a feasible QP gets its exact
+solution, an infeasible one the least-violating point with status
+`Infeasible`. It keeps its solver (factorisation, working set) in the
+workspace. PIQP (v0.8.2, built with BLASFEO) runs as `Piqp` (dense KKT),
+`PiqpSparse` (sparse LDLᵀ on the data's nonzeros, P upper triangle) and
+`PiqpMultistage` (sparse with the block-tridiagonal multistage KKT, for
+stage-ordered QPs); its workspace keeps the solver and re-runs setup when
+the sparsity pattern changes.
+
+`ocp::solve_ocp` / `solve_ocp_warm` take any backend: `Hpipm` uses HPIPM's
+OCP interface, `Daqp` with feature `daqp_multistage` DAQP's multistage
+(Riccati) solver, which keeps its model in the workspace and shifts the
+working set by one stage when that fits (MPC), and every other backend the
+stage-ordered QP of `ocp::to_qp`.
+
 Eiquadprog and HPIPM currently perform cold solves. HPIPM's separate
 `ocp::solve_ocp` directly uses its OCP interface and classical Riccati recursion;
 it also performs cold solves.

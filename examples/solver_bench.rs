@@ -23,6 +23,13 @@
 //!   the initial state and references change.
 //! - `rand_n{10,40,160}`: random dense strictly convex QPs (cold only),
 //!   for scaling.
+//! - `ocp_N{16,32,64}`: the same LIP-ZMP MPC **uncondensed** (state
+//!   [c, ċ] per axis, ZMP input), solved through `ocp::solve_ocp(_warm)`:
+//!   HPIPM and DAQP (`daqp_multistage`) by Riccati recursion, every other
+//!   backend on the stage-ordered QP (`piqp_multistage` finds its block
+//!   structure; `daqp_qp` is DAQP's dense solver on that QP). Judged by
+//!   the rollout of the controls (constraint violation and objective gap
+//!   to the reference, both 1e-6), not by `qp_check`.
 //!
 //! Per scenario × backend × mode (cold = no workspace, warm = one
 //! persistent [`QpWorkspace`] across the sequence; each stops after
@@ -32,11 +39,12 @@
 //! within 1e-5), wall-clock time per solve (median / p99 / max, the whole
 //! `solve_qp` call including data conversion), median iterations, and the
 //! largest deviation of `x` from the reference backend (qpOASES when built,
-//! else Clarabel, else ActiveSet). Native libraries are built with generic
+//! else Clarabel, else ActiveSet; for the OCPs PIQP sparse, else HPIPM). Native libraries are built with generic
 //! (not hardware-tuned) settings; see `native/README.md`.
 
 use std::time::Instant;
 
+use misa_wbc::ocp::{self, OcpProblem, OcpStage};
 use misa_wbc::qp::{
     QpConfig, QpSolution, QpSolver, QpStatus, QpWorkspace, solve_qp, solve_qp_warm,
 };
@@ -104,7 +112,71 @@ impl Qp {
 struct Scenario {
     name: String,
     seq: Vec<Qp>,
+    /// Uncondensed OCP sequence (then `seq` is empty): solved through
+    /// `ocp::solve_ocp(_warm)`, judged on the controls against the reference.
+    ocp: Vec<OcpProblem>,
     warm: bool,
+}
+
+impl Scenario {
+    fn qp(name: String, seq: Vec<Qp>, warm: bool) -> Self {
+        Self {
+            name,
+            seq,
+            ocp: Vec::new(),
+            warm,
+        }
+    }
+    fn len(&self) -> usize {
+        self.seq.len().max(self.ocp.len())
+    }
+    fn dims(&self) -> (usize, usize, usize) {
+        match self.seq.first() {
+            Some(q) => q.dims(),
+            None => {
+                let q = ocp::to_qp(&self.ocp[0]);
+                (q.h.nrows(), q.a_eq.nrows(), q.a_iq.nrows())
+            }
+        }
+    }
+}
+
+/// OCP controls are accepted when their rollout violates no constraint by
+/// more than this and their objective is within this (relative) of the
+/// reference's: the multistage solvers return no full KKT point for
+/// `qp_check`, and controls themselves are only as close as the solvers'
+/// stopping tolerances allow.
+const OCP_ACCEPT_TOL: f64 = 1e-6;
+
+/// (largest constraint violation, objective) of controls `u` on `p`.
+fn ocp_eval(p: &OcpProblem, u: &DVector<f64>) -> (f64, f64) {
+    let nu = p.stages[0].r.len();
+    let mut x = p.initial.clone();
+    let (mut viol, mut obj) = (0.0_f64, 0.0);
+    for (k, s) in p.stages.iter().enumerate() {
+        let uk = u.rows(k * nu, nu).into_owned();
+        obj += 0.5 * x.dot(&(&s.q_matrix * &x))
+            + 0.5 * uk.dot(&(&s.r_matrix * &uk))
+            + uk.dot(&(&s.s_matrix * &x))
+            + s.q.dot(&x)
+            + s.r.dot(&uk)
+            + s.constant;
+        let g = &s.c * &x + &s.d * &uk;
+        for j in 0..g.len() {
+            viol = viol.max(g[j] - s.upper[j]).max(s.lower[j] - g[j]);
+        }
+        x = &s.a * &x + &s.b * &uk + &s.bias;
+    }
+    (viol, obj)
+}
+
+fn ocp_accepted(p: &OcpProblem, status: QpStatus, u: &DVector<f64>, u_ref: &DVector<f64>) -> bool {
+    if status != QpStatus::Optimal || !u.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let (viol, obj) = ocp_eval(p, u);
+    let (_, obj_ref) = ocp_eval(p, u_ref);
+    viol <= OCP_ACCEPT_TOL && obj <= obj_ref + OCP_ACCEPT_TOL * obj_ref.abs().max(1.0)
 }
 
 const ACCEPT_TOL: f64 = 1e-5;
@@ -403,6 +475,84 @@ fn mpc_sequence(n_h: usize, ticks: usize, reference: QpSolver) -> Vec<Qp> {
     seq
 }
 
+// ─── Uncondensed MPC (OCP form) ─────────────────────────────────────────────
+
+/// The LIP-ZMP MPC as an OCP: state [c_x, ċ_x, c_y, ċ_y], input ZMP
+/// [p_x, p_y]; stage k costs q|c_k − p_ref|² + r|u_k − p_ref|², ZMP box
+/// around the reference and CoM-velocity limits on x_k. Time-invariant
+/// matrices; the references, bounds and x_0 move.
+fn ocp_problem(n_h: usize, x0: &DVector<f64>, t: f64) -> OcpProblem {
+    let m = lip(MPC_DT);
+    let (q, r) = (1.0, 1e-2);
+    let mut a = DMatrix::zeros(4, 4);
+    let mut b = DMatrix::zeros(4, 2);
+    for axis in 0..2 {
+        let o = 2 * axis;
+        for i in 0..2 {
+            for j in 0..2 {
+                a[(o + i, o + j)] = m.a[i][j];
+            }
+            b[(o + i, axis)] = m.b[i];
+        }
+    }
+    let q_matrix = DMatrix::from_diagonal(&DVector::from_vec(vec![q, 0., q, 0.]));
+    let mut c = DMatrix::zeros(4, 4);
+    c[(2, 1)] = 1.0;
+    c[(3, 3)] = 1.0;
+    let mut d = DMatrix::zeros(4, 2);
+    d[(0, 0)] = 1.0;
+    d[(1, 1)] = 1.0;
+    let stages = (0..n_h)
+        .map(|k| {
+            let pref = zmp_ref(t + k as f64 * MPC_DT);
+            OcpStage {
+                a: a.clone(),
+                b: b.clone(),
+                bias: DVector::zeros(4),
+                q_matrix: q_matrix.clone(),
+                r_matrix: DMatrix::identity(2, 2) * r,
+                s_matrix: DMatrix::zeros(2, 4),
+                q: DVector::from_vec(vec![-q * pref[0], 0., -q * pref[1], 0.]),
+                r: DVector::from_vec(vec![-r * pref[0], -r * pref[1]]),
+                c: c.clone(),
+                d: d.clone(),
+                lower: DVector::from_vec(vec![
+                    pref[0] - ZMP_HALF,
+                    pref[1] - ZMP_HALF,
+                    -VEL_MAX,
+                    -VEL_MAX,
+                ]),
+                upper: DVector::from_vec(vec![
+                    pref[0] + ZMP_HALF,
+                    pref[1] + ZMP_HALF,
+                    VEL_MAX,
+                    VEL_MAX,
+                ]),
+                constant: 0.,
+            }
+        })
+        .collect();
+    OcpProblem {
+        initial: x0.clone(),
+        stages,
+    }
+}
+
+/// Closed-loop rollout with `reference` applying u_0.
+fn ocp_sequence(n_h: usize, ticks: usize, reference: QpSolver) -> Vec<OcpProblem> {
+    let cfg = config(reference);
+    let mut x = DVector::zeros(4);
+    let mut seq = Vec::with_capacity(ticks);
+    for tick in 0..ticks {
+        let p = ocp_problem(n_h, &x, tick as f64 * MPC_DT);
+        let s = ocp::solve_ocp(&p, &cfg);
+        let st = &p.stages[0];
+        x = &st.a * &x + &st.b * s.x.rows(0, 2);
+        seq.push(p);
+    }
+    seq
+}
+
 // ─── Random scenario ────────────────────────────────────────────────────────
 
 struct Lcg(u64);
@@ -461,6 +611,14 @@ fn available() -> Vec<(&'static str, QpSolver)> {
             QpSolver::Eiquadprog,
             cfg!(feature = "eiquadprog"),
         ),
+        ("elastiqp", QpSolver::Elastiqp, cfg!(feature = "elastiqp")),
+        ("piqp", QpSolver::Piqp, cfg!(feature = "piqp")),
+        ("piqp_sparse", QpSolver::PiqpSparse, cfg!(feature = "piqp")),
+        (
+            "piqp_multistage",
+            QpSolver::PiqpMultistage,
+            cfg!(feature = "piqp"),
+        ),
     ] {
         if on {
             v.push((name, s));
@@ -517,27 +675,63 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
     let (mut times, mut iters) = (Vec::new(), Vec::new());
     let (mut ok, mut max_dx) = (0, 0.0_f64);
     let started = Instant::now();
-    for (qp, xr) in sc.seq.iter().zip(refs) {
+    for (i, xr) in refs.iter().enumerate().take(sc.len()) {
         // A backend far off the pace would hold the whole run: stop it once
         // it has used its time budget and report the solves done so far.
         if started.elapsed().as_secs_f64() > budget_s() {
             break;
         }
+        let ws_opt = if warm { Some(&mut ws) } else { None };
         let t0 = Instant::now();
-        let s = qp.solve(&cfg, if warm { Some(&mut ws) } else { None });
+        let (s, accepted, x) = if let Some(qp) = sc.seq.get(i) {
+            let s = qp.solve(&cfg, ws_opt);
+            let acc = qp.accepted(&s);
+            let x = s.x.clone();
+            (s, acc, x)
+        } else if solver.0 == "daqp_qp" {
+            // DAQP (dense) on the stage-ordered QP, for comparison with
+            // its multistage solver; conversion included in the time.
+            let q = ocp::to_qp(&sc.ocp[i]);
+            let qp = Qp {
+                h: q.h.clone(),
+                c: q.c.clone(),
+                ae: Some(q.a_eq.clone()),
+                be: Some(q.b_eq.clone()),
+                ai: Some(q.a_iq.clone()),
+                bi: Some(q.b_iq.clone()),
+            };
+            let s = qp.solve(&cfg, ws_opt);
+            let u = q.controls(&s.x);
+            let acc = ocp_accepted(&sc.ocp[i], s.status, &u, xr);
+            (s, acc, u)
+        } else {
+            let p = &sc.ocp[i];
+            let s = match ws_opt {
+                Some(w) => ocp::solve_ocp_warm(p, &cfg, w),
+                None => ocp::solve_ocp(p, &cfg),
+            };
+            let acc = ocp_accepted(p, s.status, &s.x, xr);
+            let x = s.x.clone();
+            (s, acc, x)
+        };
         times.push(t0.elapsed().as_secs_f64() * 1e6);
         iters.push(s.iterations);
-        if qp.accepted(&s) {
+        if accepted {
             ok += 1;
-            max_dx = max_dx.max((&s.x - xr).amax());
+            max_dx = max_dx.max((&x - xr).amax());
         }
     }
     times.sort_by(f64::total_cmp);
     iters.sort();
+    let label = if !sc.ocp.is_empty() && solver.0 == "daqp" && cfg!(feature = "daqp_multistage") {
+        "daqp_multistage"
+    } else {
+        solver.0
+    };
     Row {
         scenario: sc.name.clone(),
-        dims: sc.seq[0].dims(),
-        solver: solver.0,
+        dims: sc.dims(),
+        solver: label,
         mode: if warm { "warm" } else { "cold" },
         n: times.len(),
         ok,
@@ -549,33 +743,56 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
     }
 }
 
+/// Reference for the OCP scenarios: an accurate interior point that
+/// solves the uncondensed problem well.
+fn ocp_reference() -> QpSolver {
+    if cfg!(feature = "piqp") {
+        QpSolver::PiqpSparse
+    } else if cfg!(feature = "hpipm") {
+        QpSolver::Hpipm
+    } else if cfg!(feature = "clarabel") {
+        QpSolver::Clarabel
+    } else {
+        QpSolver::ActiveSet
+    }
+}
+
 fn main() {
     let reference = reference_solver();
     let mut rng = Lcg(42);
     let mut scenarios = vec![
-        Scenario {
-            name: "wbc_ref".into(),
-            seq: (0..200).map(|k| wbc_tick(k, false)).collect(),
-            warm: true,
-        },
-        Scenario {
-            name: "wbc_full".into(),
-            seq: (0..200).map(|k| wbc_tick(k, true)).collect(),
-            warm: true,
-        },
+        Scenario::qp(
+            "wbc_ref".into(),
+            (0..200).map(|k| wbc_tick(k, false)).collect(),
+            true,
+        ),
+        Scenario::qp(
+            "wbc_full".into(),
+            (0..200).map(|k| wbc_tick(k, true)).collect(),
+            true,
+        ),
     ];
     for nh in [16, 32, 64] {
-        scenarios.push(Scenario {
-            name: format!("mpc_N{nh}"),
-            seq: mpc_sequence(nh, 60, reference),
-            warm: true,
-        });
+        scenarios.push(Scenario::qp(
+            format!("mpc_N{nh}"),
+            mpc_sequence(nh, 60, reference),
+            true,
+        ));
     }
     for n in [10, 40, 160] {
+        scenarios.push(Scenario::qp(
+            format!("rand_n{n}"),
+            (0..30).map(|_| random_qp(n, &mut rng)).collect(),
+            false,
+        ));
+    }
+    let ocp_ref = ocp_reference();
+    for nh in [16, 32, 64] {
         scenarios.push(Scenario {
-            name: format!("rand_n{n}"),
-            seq: (0..30).map(|_| random_qp(n, &mut rng)).collect(),
-            warm: false,
+            name: format!("ocp_N{nh}"),
+            seq: Vec::new(),
+            ocp: ocp_sequence(nh, 60, ocp_ref),
+            warm: true,
         });
     }
 
@@ -585,7 +802,8 @@ fn main() {
     }
     let solvers = available();
     println!(
-        "solver_bench: reference = {reference:?}, accept tol = {ACCEPT_TOL:e}, solvers = {:?}\n",
+        "solver_bench: reference = {reference:?} (OCP: {:?}), accept tol = {ACCEPT_TOL:e} (OCP: rollout violation and relative objective gap {OCP_ACCEPT_TOL:e}), solvers = {:?}\n",
+        ocp_reference(),
         solvers.iter().map(|s| s.0).collect::<Vec<_>>()
     );
     println!(
@@ -594,9 +812,28 @@ fn main() {
     println!("|---|---|---|---|---|---|---|---|---|---|");
     let mut rows = Vec::new();
     let ref_cfg = config(reference);
+    let ocp_ref_cfg = config(ocp_ref);
     for sc in &scenarios {
-        let refs: Vec<DVector<f64>> = sc.seq.iter().map(|q| q.solve(&ref_cfg, None).x).collect();
-        for &s in &solvers {
+        let is_ocp = !sc.ocp.is_empty();
+        let refs: Vec<DVector<f64>> = if is_ocp {
+            sc.ocp
+                .iter()
+                .map(|p| ocp::solve_ocp(p, &ocp_ref_cfg).x)
+                .collect()
+        } else {
+            sc.seq.iter().map(|q| q.solve(&ref_cfg, None).x).collect()
+        };
+        // piqp_multistage only differs on stage-ordered (OCP) problems;
+        // daqp_qp is dense DAQP on the OCP's QP form.
+        let mut list: Vec<(&'static str, QpSolver)> = solvers
+            .iter()
+            .copied()
+            .filter(|(n, _)| is_ocp || *n != "piqp_multistage")
+            .collect();
+        if is_ocp && list.iter().any(|(n, _)| *n == "daqp") && cfg!(feature = "daqp_multistage") {
+            list.push(("daqp_qp", QpSolver::Daqp));
+        }
+        for &s in &list {
             for warm in [false, true] {
                 if warm && !sc.warm {
                     continue;

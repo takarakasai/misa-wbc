@@ -32,7 +32,23 @@ osqp = []
 hpipm = []
 # DAQP (Arnström et al. 2022) dual active set; see native/README.md.
 daqp = []
-native-all = ["proxqp", "eiquadprog", "qpoases", "osqp", "hpipm", "daqp"]
+# DAQP's multistage (Riccati) solver for `ocp::solve_ocp`; needs BLASFEO.
+daqp_multistage = ["daqp"]
+# ElastiQP (Stanford ASL 2026): DAQP-style dual active set with l1-elastic inequalities.
+elastiqp = []
+# PIQP (EPFL): proximal interior point, dense / sparse / sparse multistage KKT.
+piqp = []
+native-all = [
+    "proxqp",
+    "eiquadprog",
+    "qpoases",
+    "osqp",
+    "hpipm",
+    "daqp",
+    "daqp_multistage",
+    "elastiqp",
+    "piqp",
+]
 
 [build-dependencies]
 cc = "1.2"

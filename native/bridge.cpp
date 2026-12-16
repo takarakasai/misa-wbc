@@ -40,6 +40,13 @@ struct DaqpState {
   ~DaqpState(){if(ready){work.settings=nullptr;free_daqp_workspace(&work);free_daqp_ldp(&work);}}
 };
 #endif
+#ifdef MISA_ELASTIQP
+#include <elastiqp/das.hpp>
+#endif
+#ifdef MISA_PIQP
+#include <piqp/piqp.hpp>
+#include <Eigen/Sparse>
+#endif
 using Mat = Eigen::MatrixXd;
 using Vec = Eigen::VectorXd;
 using Clock = std::chrono::steady_clock;
@@ -56,6 +63,14 @@ struct NativeContext {
 #ifdef MISA_OSQP
  OSQPWorkspace* osqp=nullptr;
  ~NativeContext(){if(osqp)osqp_cleanup(osqp);}
+#endif
+#ifdef MISA_ELASTIQP
+ std::unique_ptr<elastiqp::das::Solver> elq; Mat elq_h,elq_a,elq_c;
+#endif
+#ifdef MISA_PIQP
+ std::unique_ptr<piqp::DenseSolver<double>> piqp_dense;
+ std::unique_ptr<piqp::SparseSolver<double>> piqp_sparse;
+ std::vector<int> piqp_pattern;
 #endif
 #ifdef MISA_DAQP
  std::unique_ptr<DaqpState> daqp;
@@ -189,9 +204,69 @@ extern "C" int misa_native_qp(int backend,int n,int me,int mi,const double* hp,c
       return code;
     }
 #endif
+#ifdef MISA_ELASTIQP
+    if(backend==6) {
+      // Elastic l1 inequalities with a large penalty: the hard QP's solution
+      // whenever it is feasible (penalty above every multiplier); otherwise
+      // the least-violating point, reported as infeasible.
+      static const double penalty=[]{const char* v=std::getenv("MISA_ELASTIQP_PENALTY");return v?std::atof(v):1e6;}();
+      auto &st=ctx->elq;std::unique_ptr<elastiqp::das::Solver> local_solver;
+      bool reused=handle&&st;times[4]=reused?1:0;
+      elastiqp::das::Solver* qp;
+      if(reused){qp=st.get();
+        if(ctx->elq_h!=H){qp->set_Q(H);ctx->elq_h=H;} if(ctx->elq_a!=A){qp->set_A(A);ctx->elq_a=A;} if(ctx->elq_c!=C){qp->set_G(C);ctx->elq_c=C;}
+        qp->set_q(g);qp->set_b(b);qp->set_h(u);times[2]=ns(t);
+      } else {
+        auto made=std::make_unique<elastiqp::das::Solver>();made->setup(H,g,A,b,C,u,Vec::Constant(mi,penalty));
+        if(handle){st=std::move(made);qp=st.get();ctx->elq_h=H;ctx->elq_a=A;ctx->elq_c=C;}else{local_solver=std::move(made);qp=local_solver.get();}
+        times[1]=ns(t);
+      }
+      qp->settings.eps_abs=std::min(ftol,otol);qp->settings.eps_rel=0;qp->settings.max_iter=max_iter;
+      t=Clock::now();const auto& sol=qp->solve();times[3]=ns(t);
+      x=sol.x;y=sol.y;z=sol.z;*iterations=sol.iters;*raw=int(sol.status);
+      if(sol.status==elastiqp::Status::kSolved){double tmax=sol.t.size()?sol.t.maxCoeff():0.;if(tmax>ftol){*raw=100;return 2;}return 0;}
+      if(handle)st.reset();
+      return sol.status==elastiqp::Status::kMaxIter?1:sol.status==elastiqp::Status::kInfeasible?2:3;
+    }
+#endif
+#ifdef MISA_PIQP
+    if(backend==7) {
+      auto &st=ctx->piqp_dense;std::unique_ptr<piqp::DenseSolver<double>> local_solver;
+      bool reused=handle&&st;times[4]=reused?1:0;piqp::DenseSolver<double>* qp;
+      auto apply=[&](piqp::DenseSolver<double>& s){auto &o=s.settings();o.eps_abs=std::min(ftol,otol);o.eps_rel=0;o.eps_duality_gap_abs=otol;o.eps_duality_gap_rel=0;o.max_iter=max_iter;o.verbose=false;};
+      if(reused){qp=st.get();apply(*qp);qp->update(H,g,A,b,C,piqp::nullopt,u);times[2]=ns(t);}
+      else{auto made=std::make_unique<piqp::DenseSolver<double>>();apply(*made);made->setup(H,g,A,b,C,piqp::nullopt,u);
+        if(handle){st=std::move(made);qp=st.get();}else{local_solver=std::move(made);qp=local_solver.get();}times[1]=ns(t);}
+      t=Clock::now();auto status=qp->solve();times[3]=ns(t);
+      const auto& r=qp->result();x=r.x;y=r.y;z=r.z_u-r.z_l;*iterations=int(r.info.iter);*raw=int(status);
+      if(status!=piqp::PIQP_SOLVED&&handle)st.reset();
+      return status==piqp::PIQP_SOLVED?0:status==piqp::PIQP_MAX_ITER_REACHED?1:(status==piqp::PIQP_PRIMAL_INFEASIBLE||status==piqp::PIQP_DUAL_INFEASIBLE)?2:3;
+    }
+    if(backend==8||backend==9) {
+      // Sparse PIQP on the nonzeros of the dense data (P: upper triangle).
+      // 9 uses the multistage KKT solver, which finds the block (stage)
+      // structure of a QP whose variables are ordered stage by stage.
+      using SpMat=Eigen::SparseMatrix<double,Eigen::ColMajor,int>;
+      Mat Hu=H.triangularView<Eigen::Upper>();SpMat P=Hu.sparseView(),As=A.sparseView(),Cs=C.sparseView();
+      P.makeCompressed();As.makeCompressed();Cs.makeCompressed();
+      std::vector<int> pattern;for(const SpMat* m:{&P,&As,&Cs}){pattern.push_back(-1);pattern.insert(pattern.end(),m->outerIndexPtr(),m->outerIndexPtr()+m->outerSize()+1);pattern.insert(pattern.end(),m->innerIndexPtr(),m->innerIndexPtr()+m->nonZeros());}
+      auto &st=ctx->piqp_sparse;std::unique_ptr<piqp::SparseSolver<double>> local_solver;
+      bool reused=handle&&st&&ctx->piqp_pattern==pattern;times[4]=reused?1:0;piqp::SparseSolver<double>* qp;
+      auto apply=[&](piqp::SparseSolver<double>& s){auto &o=s.settings();o.eps_abs=std::min(ftol,otol);o.eps_rel=0;o.eps_duality_gap_abs=otol;o.eps_duality_gap_rel=0;o.max_iter=max_iter;o.verbose=false;o.kkt_solver=backend==9?piqp::KKTSolver::sparse_multistage:piqp::KKTSolver::sparse_ldlt;};
+      if(reused){qp=st.get();apply(*qp);qp->update(P,g,As,b,Cs,piqp::nullopt,u);times[2]=ns(t);}
+      else{auto made=std::make_unique<piqp::SparseSolver<double>>();apply(*made);made->setup(P,g,As,b,Cs,piqp::nullopt,u);
+        if(handle){st=std::move(made);qp=st.get();ctx->piqp_pattern=std::move(pattern);}else{local_solver=std::move(made);qp=local_solver.get();}times[1]=ns(t);}
+      t=Clock::now();auto status=qp->solve();times[3]=ns(t);
+      const auto& r=qp->result();x=r.x;y=r.y;z=r.z_u-r.z_l;*iterations=int(r.info.iter);*raw=int(status);
+      if(status!=piqp::PIQP_SOLVED&&handle)st.reset();
+      return status==piqp::PIQP_SOLVED?0:status==piqp::PIQP_MAX_ITER_REACHED?1:(status==piqp::PIQP_PRIMAL_INFEASIBLE||status==piqp::PIQP_DUAL_INFEASIBLE)?2:3;
+    }
+#endif
     *raw=-999;return 3;
   } catch(...) { *raw=-998;return 3; }
 }
+// One stage of misa-wbc's OcpProblem (column-major matrices).
+struct MisaOcpStage {const double *a,*b,*bias,*qmat,*rmat,*smat,*q,*r,*c,*d,*lower,*upper;int ng;};
 #ifdef MISA_HPIPM
 extern "C" {
 #include <hpipm_d_ocp_qp_dim.h>
@@ -199,7 +274,6 @@ extern "C" {
 #include <hpipm_d_ocp_qp_sol.h>
 #include <hpipm_d_ocp_qp_ipm.h>
 }
-struct MisaOcpStage {const double *a,*b,*bias,*qmat,*rmat,*smat,*q,*r,*c,*d,*lower,*upper;int ng;};
 extern "C" int misa_native_ocp(int N,int nx,int nu,const double* initial,const MisaOcpStage* stages,int max_iter,double ftol,double otol,double* controls,double* multipliers,int* iterations,int* raw,uint64_t* times) noexcept {
  try {
   auto t=Clock::now();
@@ -223,4 +297,82 @@ extern "C" int misa_native_ocp(int N,int nx,int nu,const double* initial,const M
   d_ocp_qp_ipm_get_status(&ws,raw);d_ocp_qp_ipm_get_iter(&ws,iterations);return *raw==0?0:*raw==1?1:3;
  }catch(...){*raw=-998;return 3;}
 }
+#endif
+
+#ifdef MISA_DAQP_MULTISTAGE
+extern "C" {
+#include <daqp/include/multistage.h>
+}
+// misa-wbc OcpProblem (column-major stages, x_0 fixed) through DAQP's
+// multistage solver. The model persists in *handle between calls; vectors
+// are overwritten in place (DAQP detects their changes), matrices are
+// repacked only when they change.
+struct DaqpMsState {
+  int N=0,nx=0,nu=0; std::vector<int> ng;
+  DAQPMultistage prob{}; DAQPWorkspace work{}; DAQPSettings settings{}; bool ready=false;
+  std::vector<int> vnx,vnu,vnb,vng,idx0; std::vector<std::vector<double>> A,B,b,Q,S,R,q,r,C,D,lg,ug; std::vector<double> lb0,ub0;
+  std::vector<double*> pA,pB,pb,pQ,pS,pR,pq,pr,pC,pD,plg,pug,plb,pub; std::vector<int*> pidx;
+  ~DaqpMsState(){if(ready){work.settings=nullptr;free_daqp_multistage(&work);} daqp_multistage_pack_free(&prob);}
+};
+static void rowmajor(std::vector<double>& out,const double* colmajor,int rows,int cols){out.resize(size_t(rows)*cols);for(int i=0;i<rows;++i)for(int j=0;j<cols;++j)out[size_t(i)*cols+j]=colmajor[size_t(j)*rows+i];}
+extern "C" int misa_native_ocp_daqp(int N,int nx,int nu,const double* initial,const MisaOcpStage* stages,int max_iter,double ftol,double otol,double* controls,double* multipliers,int* iterations,int* raw,uint64_t* times,uintptr_t* handle) noexcept {
+ try {
+  auto t=Clock::now();
+  std::unique_ptr<DaqpMsState> local; DaqpMsState* st=handle?reinterpret_cast<DaqpMsState*>(*handle):nullptr;
+  bool same=st&&st->N==N&&st->nx==nx&&st->nu==nu;
+  if(same)for(int k=0;k<N;++k)same=same&&st->ng[k]==stages[k].ng;
+  if(st&&!same){delete st;st=nullptr;*handle=0;}
+  bool reused=st!=nullptr;times[4]=reused?1:0;
+  if(!st){st=new DaqpMsState;if(handle)*handle=reinterpret_cast<uintptr_t>(st);else local.reset(st);
+    st->N=N;st->nx=nx;st->nu=nu;st->ng.resize(N);for(int k=0;k<N;++k)st->ng[k]=stages[k].ng;
+    for(auto* v:{&st->A,&st->B,&st->b,&st->S,&st->R,&st->r})v->resize(N);
+    for(auto* v:{&st->Q,&st->q,&st->C,&st->D,&st->lg,&st->ug})v->resize(N+1);}
+  // Fill the data (row-major matrices); note whether any matrix changed.
+  bool mats=false;std::vector<double> tmp;
+  auto setm=[&](std::vector<double>& dst,const double* src,int r_,int c_){rowmajor(tmp,src,r_,c_);if(tmp!=dst){dst=tmp;mats=true;}};
+  auto setv=[&](std::vector<double>& dst,const double* src,int n_){dst.assign(src,src+n_);};
+  for(int k=0;k<N;++k){auto &s=stages[k];int g=s.ng;
+    setm(st->A[k],s.a,nx,nx);setm(st->B[k],s.b,nx,nu);setv(st->b[k],s.bias,nx);
+    setm(st->Q[k],s.qmat,nx,nx);setm(st->R[k],s.rmat,nu,nu);setm(st->S[k],s.smat,nu,nx);setv(st->q[k],s.q,nx);setv(st->r[k],s.r,nu);
+    setm(st->C[k],s.c,g,nx);setm(st->D[k],s.d,g,nu);
+    st->lg[k].resize(g);st->ug[k].resize(g);
+    for(int j=0;j<g;++j){st->lg[k][j]=std::isfinite(s.lower[j])?s.lower[j]:-DAQP_INF;st->ug[k][j]=std::isfinite(s.upper[j])?s.upper[j]:DAQP_INF;}}
+  st->lb0.assign(initial,initial+nx);st->ub0.assign(initial,initial+nx);
+  if(!reused){auto &p=st->prob;
+    st->vnx.assign(N+1,nx);st->vnu.assign(N,nu);st->vnb.assign(N+1,0);st->vnb[0]=nx;st->vng.assign(N+1,0);for(int k=0;k<N;++k)st->vng[k]=stages[k].ng;
+    st->idx0.resize(nx);for(int j=0;j<nx;++j)st->idx0[j]=nu+j;
+    auto ptrs=[](std::vector<std::vector<double>>& v,std::vector<double*>& out,size_t len){out.assign(len,nullptr);for(size_t k=0;k<v.size()&&k<len;++k)out[k]=v[k].empty()?nullptr:v[k].data();};
+    ptrs(st->A,st->pA,N);ptrs(st->B,st->pB,N);ptrs(st->b,st->pb,N);ptrs(st->S,st->pS,N);ptrs(st->R,st->pR,N);ptrs(st->r,st->pr,N);
+    ptrs(st->Q,st->pQ,N+1);ptrs(st->q,st->pq,N+1);ptrs(st->C,st->pC,N+1);ptrs(st->D,st->pD,N+1);ptrs(st->lg,st->plg,N+1);ptrs(st->ug,st->pug,N+1);
+    st->plb.assign(N+1,nullptr);st->pub.assign(N+1,nullptr);st->pidx.assign(N+1,nullptr);st->plb[0]=st->lb0.data();st->pub[0]=st->ub0.data();st->pidx[0]=st->idx0.data();
+    p.N=N;p.nx=st->vnx.data();p.nu=st->vnu.data();p.nb=st->vnb.data();p.ng=st->vng.data();p.nc=nullptr;
+    p.A=st->pA.data();p.B=st->pB.data();p.b=st->pb.data();p.Q=st->pQ.data();p.S=st->pS.data();p.R=st->pR.data();p.q=st->pq.data();p.r=st->pr.data();
+    p.idxb=st->pidx.data();p.lb=st->plb.data();p.ub=st->pub.data();p.C=st->pC.data();p.D=st->pD.data();p.lg=st->plg.data();p.ug=st->pug.data();}
+  daqp_default_settings(&st->settings);st->settings.primal_tol=ftol;st->settings.iter_limit=max_iter;
+  int flag;
+  if(!reused){
+    if(daqp_multistage_pack(&st->prob)<0){*raw=-997;return 3;}
+    st->work=DAQPWorkspace{};st->work.settings=&st->settings;
+    flag=setup_daqp_multistage(&st->prob,&st->work);times[1]=ns(t);
+    if(flag<0){*raw=flag;if(handle){delete st;*handle=0;}return flag==DAQP_EXIT_INFEASIBLE||flag==DAQP_EXIT_OVERDETERMINED_INITIAL?2:3;}
+    st->ready=true;
+  } else {
+    int mask=DAQP_MULTISTAGE_UPDATE_SHIFT;
+    if(mats){if(daqp_multistage_pack(&st->prob)<0){*raw=-997;return 3;}mask|=DAQP_MULTISTAGE_UPDATE_MATRICES;}
+    flag=daqp_multistage_update(&st->work,mask);times[2]=ns(t);
+    if(flag<0){*raw=flag;delete st;*handle=0;return 3;}
+  }
+  int nz=daqp_multistage_nz(&st->prob),m=daqp_multistage_m(&st->prob);
+  std::vector<double> zbuf(nz),lam(m);DAQPResult res{};res.x=zbuf.data();res.lam=lam.data();
+  t=Clock::now();daqp_multistage_solve(&res,&st->work);times[3]=ns(t);
+  *raw=res.exitflag;*iterations=res.iter;
+  for(int k=0;k<N;++k)std::copy(zbuf.begin()+size_t(k)*(nx+nu)+nx,zbuf.begin()+size_t(k)*(nx+nu)+nx+nu,controls+size_t(k)*nu);
+  if(res.exitflag>0 && daqp_multistage_duals(&st->work,lam.data(),nullptr)){
+    int off=0,src=nx;for(int k=0;k<N;++k){for(int j=0;j<stages[k].ng;++j)multipliers[off+j]=lam[src+j];off+=stages[k].ng;src+=stages[k].ng;}}
+  int code=res.exitflag==DAQP_EXIT_OPTIMAL?0:res.exitflag==DAQP_EXIT_ITERLIMIT?1:res.exitflag==DAQP_EXIT_INFEASIBLE?2:3;
+  if(code!=0&&handle){delete st;*handle=0;}
+  return code;
+ }catch(...){*raw=-998;return 3;}
+}
+extern "C" void misa_native_ocp_daqp_free(uintptr_t h) noexcept {delete reinterpret_cast<DaqpMsState*>(h);}
 #endif
