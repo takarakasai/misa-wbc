@@ -1,0 +1,650 @@
+//! Every QP backend on the same robot-shaped QP sequences (run with `--release`).
+//!
+//! ```text
+//! bash native/setup.sh
+//! cargo run --release --example solver_bench --features native-all [-- out.csv]
+//! SOLVERS=qpoases,daqp,proxqp SCENARIOS=wbc_ref,mpc_N32 cargo run --release --example solver_bench --features native-all
+//! ```
+//!
+//! Scenarios (each a sequence of QPs, generated once and handed to every
+//! backend unchanged, so all backends solve exactly the same problems):
+//!
+//! - `wbc_ref`: Go2-scale whole-body control tick (n = 42), explicit
+//!   formulation `x = [q̈; f; τ]`. The equation of motion is a hard
+//!   equality, torque box and friction pyramids hard inequalities; contact
+//!   no-motion (weight 1e2), base acceleration and force distribution
+//!   (1) and a regulariser (1e-3) form the cost. Only the references drift: `H` and the constraint
+//!   matrices are constant (the qpOASES/DAQP hot-start use case).
+//! - `wbc_full`: the same, but `M`, `h` and the contact Jacobian also drift
+//!   every tick, as they do on a moving robot: every matrix changes.
+//! - `mpc_N{16,32,64}`: condensed linear-inverted-pendulum ZMP MPC
+//!   (two axes, horizon N, 50 ms), ZMP box and CoM-velocity limits, walking
+//!   references, closed loop. `H` and the constraint matrix are constant,
+//!   the initial state and references change.
+//! - `rand_n{10,40,160}`: random dense strictly convex QPs (cold only),
+//!   for scaling.
+//!
+//! Per scenario × backend × mode (cold = no workspace, warm = one
+//! persistent [`QpWorkspace`] across the sequence; each stops after
+//! `BENCH_BUDGET_S` seconds, default 10, so `ok` is out of the solves
+//! actually run) it reports the success
+//! rate (status `Optimal` **and** the independent `qp_check` residuals
+//! within 1e-5), wall-clock time per solve (median / p99 / max, the whole
+//! `solve_qp` call including data conversion), median iterations, and the
+//! largest deviation of `x` from the reference backend (qpOASES when built,
+//! else Clarabel, else ActiveSet). Native libraries are built with generic
+//! (not hardware-tuned) settings; see `native/README.md`.
+
+use std::time::Instant;
+
+use misa_wbc::qp::{
+    QpConfig, QpSolution, QpSolver, QpStatus, QpWorkspace, solve_qp, solve_qp_warm,
+};
+use misa_wbc::{Dynamics, Formulation, Task, qp_check, tasks};
+use nalgebra::{DMatrix, DVector};
+
+// ─── Problem container ──────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct Qp {
+    h: DMatrix<f64>,
+    c: DVector<f64>,
+    ae: Option<DMatrix<f64>>,
+    be: Option<DVector<f64>>,
+    ai: Option<DMatrix<f64>>,
+    bi: Option<DVector<f64>>,
+}
+
+impl Qp {
+    fn solve(&self, cfg: &QpConfig, ws: Option<&mut QpWorkspace>) -> QpSolution {
+        match ws {
+            Some(ws) => solve_qp_warm(
+                &self.h,
+                &self.c,
+                self.ae.as_ref(),
+                self.be.as_ref(),
+                self.ai.as_ref(),
+                self.bi.as_ref(),
+                None,
+                cfg,
+                ws,
+            ),
+            None => solve_qp(
+                &self.h,
+                &self.c,
+                self.ae.as_ref(),
+                self.be.as_ref(),
+                self.ai.as_ref(),
+                self.bi.as_ref(),
+                None,
+                cfg,
+            ),
+        }
+    }
+    fn accepted(&self, s: &QpSolution) -> bool {
+        s.status == QpStatus::Optimal
+            && qp_check::check(
+                &self.h,
+                &self.c,
+                self.ae.as_ref().zip(self.be.as_ref()),
+                self.ai.as_ref().zip(self.bi.as_ref()),
+                s,
+            )
+            .accepted(ACCEPT_TOL)
+    }
+    fn dims(&self) -> (usize, usize, usize) {
+        (
+            self.h.nrows(),
+            self.ae.as_ref().map_or(0, |a| a.nrows()),
+            self.ai.as_ref().map_or(0, |a| a.nrows()),
+        )
+    }
+}
+
+struct Scenario {
+    name: String,
+    seq: Vec<Qp>,
+    warm: bool,
+}
+
+const ACCEPT_TOL: f64 = 1e-5;
+
+fn config(solver: QpSolver) -> QpConfig {
+    QpConfig {
+        solver,
+        max_iters: 10_000,
+        feasibility_tol: 1e-7,
+        optimality_tol: 1e-7,
+        ..Default::default()
+    }
+}
+
+// ─── WBC scenario (Go2-scale) ───────────────────────────────────────────────
+
+const NV: usize = 18;
+const NA: usize = 12;
+const NC: usize = 4;
+const NF: usize = 3 * NC;
+const MU: f64 = 0.6;
+const TAU_MAX: f64 = 23.7;
+const TOTAL_MASS: f64 = 15.0;
+
+/// Go2-plausible `M`, `h`, `Jc`, `J̇v` (as in `formulation_bench`),
+/// perturbed by `s` to mimic a configuration that moves between ticks.
+fn go2_like_system(s: f64) -> (DMatrix<f64>, DVector<f64>, DMatrix<f64>, DVector<f64>) {
+    let mut mass = DMatrix::zeros(NV, NV);
+    for i in 0..3 {
+        mass[(i, i)] = TOTAL_MASS;
+    }
+    for (i, inertia) in [(3, 0.36), (4, 0.45), (5, 0.20)] {
+        mass[(i, i)] = inertia;
+    }
+    for j in 0..NA {
+        mass[(6 + j, 6 + j)] = 0.06 + 0.02 * ((j % 3) as f64);
+    }
+    let l = DMatrix::from_fn(NV, 4, |i, j| {
+        0.08 * ((i * 7 + j * 3) as f64 * 0.41 + 0.3 * s).sin()
+    });
+    mass += &l * l.transpose();
+
+    let mut h = DVector::zeros(NV);
+    h[2] = TOTAL_MASS * 9.81;
+    for j in 0..NA {
+        h[6 + j] = 0.4 * ((j as f64) * 0.9 + s).sin();
+    }
+    let feet = [
+        (0.19, -0.14, -0.30),
+        (0.19, 0.14, -0.30),
+        (-0.19, -0.14, -0.30),
+        (-0.19, 0.14, -0.30),
+    ];
+    let mut jc = DMatrix::zeros(NF, NV);
+    for (c, &(px, py, pz)) in feet.iter().enumerate() {
+        let (px, pz) = (px + 0.02 * (s + c as f64).sin(), pz + 0.01 * s.cos());
+        let r = 3 * c;
+        for i in 0..3 {
+            jc[(r + i, i)] = 1.0;
+        }
+        #[rustfmt::skip]
+        let skew = [
+            [0.0, -pz,  py],
+            [ pz, 0.0, -px],
+            [-py,  px, 0.0],
+        ];
+        for i in 0..3 {
+            for k in 0..3 {
+                jc[(r + i, 3 + k)] = -skew[i][k];
+                jc[(r + i, 6 + 3 * c + k)] = 0.25 * ((i * 3 + k + c) as f64 * 0.7 + 0.2 * s).cos();
+            }
+        }
+    }
+    let dj_v = DVector::from_fn(NF, |i, _| 0.05 * ((i as f64) * 1.3 + s).sin());
+    (mass, h, jc, dj_v)
+}
+
+fn wbc_tick(tick: usize, matrices_move: bool) -> Qp {
+    let phase = tick as f64 * 0.05;
+    let s = if matrices_move { phase } else { 0.0 };
+    let (mass, h_dyn, jc, dj_v) = go2_like_system(s);
+    let d = Dynamics::new(Formulation::Explicit, &mass, &h_dyn, &jc, NA);
+    let f = d.forces();
+
+    // Hard level: equation of motion + contact no-motion (equalities),
+    // torque limits + friction pyramids (inequalities).
+    let mut hard =
+        d.dynamics_task().unwrap() + tasks::box_bound(d.tau(), &DVector::from_element(NA, TAU_MAX));
+    for c in 0..NC {
+        let mut sel = DMatrix::zeros(3, NF);
+        for i in 0..3 {
+            sel[(i, 3 * c + i)] = 1.0;
+        }
+        hard = hard + tasks::friction_pyramid(&(&sel * &f), MU);
+    }
+
+    // Soft levels: base acceleration + force distribution, then regulariser.
+    let mut j_base = DMatrix::zeros(3, NV);
+    for i in 0..3 {
+        j_base[(i, i)] = 1.0;
+    }
+    let base_ref = DVector::from_fn(3, |i, _| 6.0 * (phase + i as f64 * 0.9).sin());
+    let mut f_nom = DVector::zeros(NF);
+    for c in 0..NC {
+        let shift = 0.8 * (phase + c as f64 * std::f64::consts::FRAC_PI_2).sin();
+        f_nom[3 * c + 2] = TOTAL_MASS * 9.81 / NC as f64 * (1.0 + shift);
+    }
+    let contact = tasks::zero_contact_acceleration(d.qddot(), &jc, &dj_v);
+    let track = tasks::cartesian_acceleration(d.qddot(), &j_base, &base_ref, &DVector::zeros(3))
+        + tasks::regularize(&f, &f_nom);
+    let reg =
+        tasks::track(d.qddot(), &DVector::zeros(NV)) + tasks::track(d.tau(), &DVector::zeros(NA));
+
+    let n = d.layout().n_decision();
+    let mut h = DMatrix::<f64>::identity(n, n) * 1e-6;
+    let mut c = DVector::zeros(n);
+    for (t, w) in [(&contact, 1e2), (&track, 1.0), (&reg, 1e-3)] {
+        h += w * t.a.transpose() * &t.a;
+        c -= w * t.a.transpose() * &t.b;
+    }
+    let Task { a, b, d: dm, f: fv } = hard;
+    Qp {
+        h,
+        c,
+        ae: Some(a),
+        be: Some(b),
+        ai: Some(dm),
+        bi: Some(fv),
+    }
+}
+
+// ─── MPC scenario (condensed LIP ZMP preview) ───────────────────────────────
+
+struct Lip {
+    a: [[f64; 2]; 2],
+    b: [f64; 2],
+}
+
+fn lip(dt: f64) -> Lip {
+    let w = (9.81_f64 / 0.8).sqrt();
+    let (ch, sh) = ((w * dt).cosh(), (w * dt).sinh());
+    Lip {
+        a: [[ch, sh / w], [w * sh, ch]],
+        b: [1.0 - ch, -w * sh],
+    }
+}
+
+/// Footstep ZMP reference (x forward, y lateral) at time `t`.
+fn zmp_ref(t: f64) -> [f64; 2] {
+    let step = 0.4;
+    let k = (t / step).floor();
+    if k < 2.0 {
+        return [0.0, 0.0];
+    }
+    let side = if (k as i64) % 2 == 0 { 0.1 } else { -0.1 };
+    [0.1 * (k - 1.0), side]
+}
+
+/// Condensed matrices for horizon `n_h`: per axis, predicted CoM position
+/// and velocity are `Px·x0 + Pu·u`, `Vx·x0 + Vu·u`.
+struct Condensed {
+    n_h: usize,
+    px: DMatrix<f64>,
+    pu: DMatrix<f64>,
+    vx: DMatrix<f64>,
+    vu: DMatrix<f64>,
+}
+
+fn condense(m: &Lip, n_h: usize) -> Condensed {
+    let mut px = DMatrix::zeros(n_h, 2);
+    let mut vx = DMatrix::zeros(n_h, 2);
+    let mut pu = DMatrix::zeros(n_h, n_h);
+    let mut vu = DMatrix::zeros(n_h, n_h);
+    // powers of A applied to unit vectors
+    let mut ak = [[1.0, 0.0], [0.0, 1.0]];
+    let mut ab: Vec<[f64; 2]> = Vec::new(); // A^j B
+    let mut cur = m.b;
+    for k in 0..n_h {
+        ak = mul(&m.a, &ak);
+        px[(k, 0)] = ak[0][0];
+        px[(k, 1)] = ak[0][1];
+        vx[(k, 0)] = ak[1][0];
+        vx[(k, 1)] = ak[1][1];
+        ab.push(cur);
+        cur = [
+            m.a[0][0] * cur[0] + m.a[0][1] * cur[1],
+            m.a[1][0] * cur[0] + m.a[1][1] * cur[1],
+        ];
+    }
+    for k in 0..n_h {
+        for j in 0..=k {
+            pu[(k, j)] = ab[k - j][0];
+            vu[(k, j)] = ab[k - j][1];
+        }
+    }
+    Condensed {
+        n_h,
+        px,
+        pu,
+        vx,
+        vu,
+    }
+}
+
+fn mul(a: &[[f64; 2]; 2], b: &[[f64; 2]; 2]) -> [[f64; 2]; 2] {
+    let mut r = [[0.0; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
+        }
+    }
+    r
+}
+
+const MPC_DT: f64 = 0.05;
+const ZMP_HALF: f64 = 0.05;
+const VEL_MAX: f64 = 0.8;
+
+/// QP over u = [u_x; u_y] (ZMP per node) for state x0 = [[c, ċ]; 2] at time t.
+fn mpc_qp(cd: &Condensed, x0: &[[f64; 2]; 2], t: f64) -> Qp {
+    let nh = cd.n_h;
+    let n = 2 * nh;
+    let (q, r, rd) = (1.0, 1e-2, 1e-1);
+    let mut h = DMatrix::zeros(n, n);
+    let mut c = DVector::zeros(n);
+    let mut ai = DMatrix::zeros(4 * n, n);
+    let mut bi = DVector::zeros(4 * n);
+    // first-difference operator for ΔU
+    let mut dmat = DMatrix::<f64>::identity(nh, nh);
+    for k in 1..nh {
+        dmat[(k, k - 1)] = -1.0;
+    }
+    let hax = q * cd.pu.transpose() * &cd.pu
+        + r * DMatrix::<f64>::identity(nh, nh)
+        + rd * dmat.transpose() * &dmat;
+    for axis in 0..2 {
+        let o = axis * nh;
+        h.view_mut((o, o), (nh, nh)).copy_from(&hax);
+        let x = DVector::from_vec(x0[axis].to_vec());
+        let free_p = &cd.px * &x;
+        let free_v = &cd.vx * &x;
+        let pref = DVector::from_fn(nh, |k, _| zmp_ref(t + (k + 1) as f64 * MPC_DT)[axis]);
+        // cost q|Pu u + Px x0 - pref|² + r|u - pref|² + rd|D u - e0 u_prev|² (u_prev ≈ pref_0)
+        let mut e0 = DVector::zeros(nh);
+        e0[0] = zmp_ref(t)[axis];
+        let ca =
+            q * cd.pu.transpose() * (&free_p - &pref) - r * &pref - rd * dmat.transpose() * &e0;
+        c.rows_mut(o, nh).copy_from(&ca);
+        // ZMP box around the reference:  u ≤ pref + d,  -u ≤ -(pref - d)
+        for k in 0..nh {
+            let row = 4 * o + 4 * k;
+            ai[(row, o + k)] = 1.0;
+            bi[row] = pref[k] + ZMP_HALF;
+            ai[(row + 1, o + k)] = -1.0;
+            bi[row + 1] = -(pref[k] - ZMP_HALF);
+            // CoM velocity limits:  ±(Vu u + Vx x0) ≤ VEL_MAX
+            for j in 0..nh {
+                ai[(row + 2, o + j)] = cd.vu[(k, j)];
+                ai[(row + 3, o + j)] = -cd.vu[(k, j)];
+            }
+            bi[row + 2] = VEL_MAX - free_v[k];
+            bi[row + 3] = VEL_MAX + free_v[k];
+        }
+    }
+    Qp {
+        h,
+        c,
+        ae: None,
+        be: None,
+        ai: Some(ai),
+        bi: Some(bi),
+    }
+}
+
+/// Closed-loop rollout with `reference` applying u0; returns the QP sequence.
+fn mpc_sequence(n_h: usize, ticks: usize, reference: QpSolver) -> Vec<Qp> {
+    let m = lip(MPC_DT);
+    let cd = condense(&m, n_h);
+    let mut x = [[0.0, 0.0], [0.0, 0.0]];
+    let cfg = config(reference);
+    let mut seq = Vec::with_capacity(ticks);
+    for tick in 0..ticks {
+        let t = tick as f64 * MPC_DT;
+        let qp = mpc_qp(&cd, &x, t);
+        let s = qp.solve(&cfg, None);
+        for axis in 0..2 {
+            let u = s.x[axis * n_h];
+            let xa = x[axis];
+            x[axis] = [
+                m.a[0][0] * xa[0] + m.a[0][1] * xa[1] + m.b[0] * u,
+                m.a[1][0] * xa[0] + m.a[1][1] * xa[1] + m.b[1] * u,
+            ];
+        }
+        seq.push(qp);
+    }
+    seq
+}
+
+// ─── Random scenario ────────────────────────────────────────────────────────
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+}
+
+fn random_qp(n: usize, rng: &mut Lcg) -> Qp {
+    let l = DMatrix::from_fn(n, n, |_, _| rng.next());
+    let h = &l * l.transpose() / n as f64 + DMatrix::identity(n, n) * 1e-2;
+    let c = DVector::from_fn(n, |_, _| rng.next() * 5.0);
+    let me = n / 5;
+    let mi = n + n / 10;
+    let ae = DMatrix::from_fn(me, n, |_, _| rng.next());
+    let x_feas = DVector::from_fn(n, |_, _| rng.next() * 0.1);
+    let be = &ae * &x_feas;
+    let ai = DMatrix::from_fn(mi, n, |_, _| rng.next());
+    let bi = &ai * &x_feas + DVector::from_fn(mi, |_, _| rng.next().abs() * 0.5 + 0.01);
+    Qp {
+        h,
+        c,
+        ae: Some(ae),
+        be: Some(be),
+        ai: Some(ai),
+        bi: Some(bi),
+    }
+}
+
+// ─── Runner ─────────────────────────────────────────────────────────────────
+
+fn available() -> Vec<(&'static str, QpSolver)> {
+    // The crate's own textbook Ipm / Admm are slow at these sizes; they are
+    // only run when named in SOLVERS.
+    let mut v = vec![
+        ("activeset", QpSolver::ActiveSet),
+        ("ipm", QpSolver::Ipm),
+        ("admm", QpSolver::Admm),
+    ];
+    if cfg!(feature = "clarabel") {
+        v.push(("clarabel", QpSolver::Clarabel));
+    }
+    for (name, s, on) in [
+        ("qpoases", QpSolver::Qpoases, cfg!(feature = "qpoases")),
+        ("daqp", QpSolver::Daqp, cfg!(feature = "daqp")),
+        ("proxqp", QpSolver::Proxqp, cfg!(feature = "proxqp")),
+        ("osqp", QpSolver::Osqp, cfg!(feature = "osqp")),
+        ("hpipm", QpSolver::Hpipm, cfg!(feature = "hpipm")),
+        (
+            "eiquadprog",
+            QpSolver::Eiquadprog,
+            cfg!(feature = "eiquadprog"),
+        ),
+    ] {
+        if on {
+            v.push((name, s));
+        }
+    }
+    if let Ok(filter) = std::env::var("SOLVERS") {
+        let want: Vec<String> = filter.split(',').map(|s| s.trim().to_lowercase()).collect();
+        v.retain(|(n, _)| want.iter().any(|w| w == n));
+    } else {
+        v.retain(|(n, _)| *n != "ipm" && *n != "admm");
+    }
+    v
+}
+
+fn reference_solver() -> QpSolver {
+    if cfg!(feature = "qpoases") {
+        QpSolver::Qpoases
+    } else if cfg!(feature = "clarabel") {
+        QpSolver::Clarabel
+    } else {
+        QpSolver::ActiveSet
+    }
+}
+
+struct Row {
+    scenario: String,
+    dims: (usize, usize, usize),
+    solver: &'static str,
+    mode: &'static str,
+    n: usize,
+    ok: usize,
+    med_us: f64,
+    p99_us: f64,
+    max_us: f64,
+    med_iter: usize,
+    max_dx: f64,
+}
+
+/// Wall-clock budget per scenario × backend × mode (env BENCH_BUDGET_S, default 10 s).
+fn budget_s() -> f64 {
+    std::env::var("BENCH_BUDGET_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10.0)
+}
+
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], warm: bool) -> Row {
+    let cfg = config(solver.1);
+    let mut ws = QpWorkspace::new();
+    let (mut times, mut iters) = (Vec::new(), Vec::new());
+    let (mut ok, mut max_dx) = (0, 0.0_f64);
+    let started = Instant::now();
+    for (qp, xr) in sc.seq.iter().zip(refs) {
+        // A backend far off the pace would hold the whole run: stop it once
+        // it has used its time budget and report the solves done so far.
+        if started.elapsed().as_secs_f64() > budget_s() {
+            break;
+        }
+        let t0 = Instant::now();
+        let s = qp.solve(&cfg, if warm { Some(&mut ws) } else { None });
+        times.push(t0.elapsed().as_secs_f64() * 1e6);
+        iters.push(s.iterations);
+        if qp.accepted(&s) {
+            ok += 1;
+            max_dx = max_dx.max((&s.x - xr).amax());
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    iters.sort();
+    Row {
+        scenario: sc.name.clone(),
+        dims: sc.seq[0].dims(),
+        solver: solver.0,
+        mode: if warm { "warm" } else { "cold" },
+        n: times.len(),
+        ok,
+        med_us: pct(&times, 0.5),
+        p99_us: pct(&times, 0.99),
+        max_us: *times.last().unwrap(),
+        med_iter: iters[iters.len() / 2],
+        max_dx,
+    }
+}
+
+fn main() {
+    let reference = reference_solver();
+    let mut rng = Lcg(42);
+    let mut scenarios = vec![
+        Scenario {
+            name: "wbc_ref".into(),
+            seq: (0..200).map(|k| wbc_tick(k, false)).collect(),
+            warm: true,
+        },
+        Scenario {
+            name: "wbc_full".into(),
+            seq: (0..200).map(|k| wbc_tick(k, true)).collect(),
+            warm: true,
+        },
+    ];
+    for nh in [16, 32, 64] {
+        scenarios.push(Scenario {
+            name: format!("mpc_N{nh}"),
+            seq: mpc_sequence(nh, 60, reference),
+            warm: true,
+        });
+    }
+    for n in [10, 40, 160] {
+        scenarios.push(Scenario {
+            name: format!("rand_n{n}"),
+            seq: (0..30).map(|_| random_qp(n, &mut rng)).collect(),
+            warm: false,
+        });
+    }
+
+    if let Ok(filter) = std::env::var("SCENARIOS") {
+        let want: Vec<&str> = filter.split(',').map(str::trim).collect();
+        scenarios.retain(|s| want.contains(&s.name.as_str()));
+    }
+    let solvers = available();
+    println!(
+        "solver_bench: reference = {reference:?}, accept tol = {ACCEPT_TOL:e}, solvers = {:?}\n",
+        solvers.iter().map(|s| s.0).collect::<Vec<_>>()
+    );
+    println!(
+        "| scenario | n/me/mi | solver | mode | ok | median µs | p99 µs | max µs | med iter | max |Δx| |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    let mut rows = Vec::new();
+    let ref_cfg = config(reference);
+    for sc in &scenarios {
+        let refs: Vec<DVector<f64>> = sc.seq.iter().map(|q| q.solve(&ref_cfg, None).x).collect();
+        for &s in &solvers {
+            for warm in [false, true] {
+                if warm && !sc.warm {
+                    continue;
+                }
+                let r = run(sc, s, &refs, warm);
+                println!(
+                    "| {} | {}/{}/{} | {} | {} | {}/{} | {:.1} | {:.1} | {:.1} | {} | {:.1e} |",
+                    r.scenario,
+                    r.dims.0,
+                    r.dims.1,
+                    r.dims.2,
+                    r.solver,
+                    r.mode,
+                    r.ok,
+                    r.n,
+                    r.med_us,
+                    r.p99_us,
+                    r.max_us,
+                    r.med_iter,
+                    r.max_dx
+                );
+                rows.push(r);
+            }
+        }
+    }
+    if let Some(path) = std::env::args().nth(1) {
+        let mut out = String::from(
+            "scenario,n,me,mi,solver,mode,ticks,ok,median_us,p99_us,max_us,median_iter,max_dx\n",
+        );
+        for r in &rows {
+            out += &format!(
+                "{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{:.3e}\n",
+                r.scenario,
+                r.dims.0,
+                r.dims.1,
+                r.dims.2,
+                r.solver,
+                r.mode,
+                r.n,
+                r.ok,
+                r.med_us,
+                r.p99_us,
+                r.max_us,
+                r.med_iter,
+                r.max_dx
+            );
+        }
+        std::fs::write(&path, out).expect("write csv");
+        println!("\nwrote {path}");
+    }
+}

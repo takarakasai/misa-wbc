@@ -101,6 +101,12 @@ pub enum QpSolver {
     Osqp,
     /// HPIPM dense interior point (feature `hpipm`).
     Hpipm,
+    /// DAQP dual active set with recursive LDLᵀ updates (feature `daqp`;
+    /// Arnström, Bemporad & Axehill, IEEE TAC 2022). With a
+    /// [`QpWorkspace`] it keeps its LDP and working set between solves,
+    /// so a tick whose `H` and constraint matrix are unchanged reuses the
+    /// factorisation and starts from the previous working set.
+    Daqp,
 }
 
 // ─── Public types ───────────────────────────────────────────────────────────
@@ -236,7 +242,8 @@ pub struct QpWorkspace {
         feature = "eiquadprog",
         feature = "qpoases",
         feature = "osqp",
-        feature = "hpipm"
+        feature = "hpipm",
+        feature = "daqp"
     ))]
     native: NativeWorkspace,
 }
@@ -246,7 +253,8 @@ pub struct QpWorkspace {
     feature = "eiquadprog",
     feature = "qpoases",
     feature = "osqp",
-    feature = "hpipm"
+    feature = "hpipm",
+    feature = "daqp"
 ))]
 #[derive(Debug, Default)]
 struct NativeWorkspace {
@@ -257,7 +265,8 @@ struct NativeWorkspace {
     feature = "eiquadprog",
     feature = "qpoases",
     feature = "osqp",
-    feature = "hpipm"
+    feature = "hpipm",
+    feature = "daqp"
 ))]
 impl Clone for NativeWorkspace {
     fn clone(&self) -> Self {
@@ -269,7 +278,8 @@ impl Clone for NativeWorkspace {
     feature = "eiquadprog",
     feature = "qpoases",
     feature = "osqp",
-    feature = "hpipm"
+    feature = "hpipm",
+    feature = "daqp"
 ))]
 impl Drop for NativeWorkspace {
     fn drop(&mut self) {
@@ -294,7 +304,8 @@ impl QpWorkspace {
             feature = "eiquadprog",
             feature = "qpoases",
             feature = "osqp",
-            feature = "hpipm"
+            feature = "hpipm",
+            feature = "daqp"
         ))]
         {
             self.native = NativeWorkspace::default();
@@ -431,7 +442,8 @@ fn solve_qp_impl(
         | QpSolver::Eiquadprog
         | QpSolver::Qpoases
         | QpSolver::Osqp
-        | QpSolver::Hpipm => solve_qp_native(
+        | QpSolver::Hpipm
+        | QpSolver::Daqp => solve_qp_native(
             h_eff,
             c_eff,
             a_eq,
@@ -3466,7 +3478,8 @@ mod tests {
     feature = "eiquadprog",
     feature = "qpoases",
     feature = "osqp",
-    feature = "hpipm"
+    feature = "hpipm",
+    feature = "daqp"
 ))]
 unsafe extern "C" {
     fn misa_native_qp(
@@ -3512,6 +3525,7 @@ fn solve_qp_native(
         QpSolver::Qpoases => cfg!(feature = "qpoases"),
         QpSolver::Osqp => cfg!(feature = "osqp"),
         QpSolver::Hpipm => cfg!(feature = "hpipm"),
+        QpSolver::Daqp => cfg!(feature = "daqp"),
         _ => false,
     };
     assert!(
@@ -3524,7 +3538,8 @@ fn solve_qp_native(
         feature = "eiquadprog",
         feature = "qpoases",
         feature = "osqp",
-        feature = "hpipm"
+        feature = "hpipm",
+        feature = "daqp"
     ))]
     {
         let n = h.nrows();
@@ -3599,6 +3614,7 @@ fn solve_qp_native(
             QpSolver::Qpoases => 2,
             QpSolver::Osqp => 3,
             QpSolver::Hpipm => 4,
+            QpSolver::Daqp => 5,
             _ => unreachable!(),
         };
         let mut x = DVector::zeros(n);
@@ -3686,7 +3702,8 @@ fn solve_qp_native(
         feature = "eiquadprog",
         feature = "qpoases",
         feature = "osqp",
-        feature = "hpipm"
+        feature = "hpipm",
+        feature = "daqp"
     )))]
     {
         let _ = (h, c, ae, be, ai, bi, workspace);
@@ -3701,7 +3718,8 @@ fn solve_qp_native(
         feature = "eiquadprog",
         feature = "qpoases",
         feature = "osqp",
-        feature = "hpipm"
+        feature = "hpipm",
+        feature = "daqp"
     )
 ))]
 mod native_tests {
@@ -3718,6 +3736,8 @@ mod native_tests {
         v.push(QpSolver::Osqp);
         #[cfg(feature = "hpipm")]
         v.push(QpSolver::Hpipm);
+        #[cfg(feature = "daqp")]
+        v.push(QpSolver::Daqp);
         v
     }
     #[test]
@@ -3887,6 +3907,71 @@ mod native_tests {
             );
         }
     }
+    /// DAQP's persistent model: with `H` and the constraint matrix fixed
+    /// and only `g` / `b` moving (the MPC case), the warm solve keeps the
+    /// factorisation and working set and still matches a cold solve.
+    #[cfg(feature = "daqp")]
+    #[test]
+    fn daqp_hotstart_fixed_matrices_matches_cold() {
+        let n = 6;
+        let h = DMatrix::from_fn(n, n, |i, j| {
+            if i == j {
+                2.0
+            } else {
+                0.3 / (1.0 + (i + j) as f64)
+            }
+        });
+        let ae = DMatrix::from_row_slice(1, n, &[1., 1., 1., 1., 1., 1.]);
+        let mut ai = DMatrix::zeros(2 * n, n);
+        for i in 0..n {
+            ai[(2 * i, i)] = 1.0;
+            ai[(2 * i + 1, i)] = -1.0;
+        }
+        let cfg = QpConfig {
+            solver: QpSolver::Daqp,
+            feasibility_tol: 1e-9,
+            optimality_tol: 1e-9,
+            ..Default::default()
+        };
+        let mut ws = QpWorkspace::new();
+        let (mut warm_iters, mut cold_iters) = (0, 0);
+        for k in 0..20 {
+            let t = k as f64 * 0.3;
+            let g = DVector::from_fn(n, |i, _| 2.0 * (t + i as f64).sin());
+            let be = DVector::from_element(1, 0.5 * t.cos());
+            let bi = DVector::from_fn(2 * n, |i, _| 0.2 + 0.05 * ((i as f64) + t).cos());
+            let eq = (Some(&ae), Some(&be));
+            let cold = solve_qp(&h, &g, eq.0, eq.1, Some(&ai), Some(&bi), None, &cfg);
+            let warm = solve_qp_warm(
+                &h,
+                &g,
+                eq.0,
+                eq.1,
+                Some(&ai),
+                Some(&bi),
+                None,
+                &cfg,
+                &mut ws,
+            );
+            assert_eq!(cold.status, QpStatus::Optimal, "{cold:?}");
+            assert_eq!(warm.status, QpStatus::Optimal, "{warm:?}");
+            assert!((&cold.x - &warm.x).norm() < 1e-8, "{cold:?} {warm:?}");
+            for s in [&cold, &warm] {
+                let r = crate::qp_check::check(&h, &g, Some((&ae, &be)), Some((&ai, &bi)), s);
+                assert!(r.accepted(1e-7), "{r:?}");
+            }
+            assert_eq!(warm.diagnostics.as_ref().unwrap().warm_start_used, k > 0);
+            if k > 0 {
+                warm_iters += warm.iterations;
+                cold_iters += cold.iterations;
+            }
+        }
+        assert!(
+            warm_iters <= cold_iters,
+            "warm {warm_iters} vs cold {cold_iters}"
+        );
+    }
+
     #[test]
     fn native_infeasible_not_optimal() {
         let h = DMatrix::identity(1, 1);
@@ -3948,7 +4033,7 @@ mod native_tests {
                 used,
                 matches!(
                     solver,
-                    QpSolver::Proxqp | QpSolver::Qpoases | QpSolver::Osqp
+                    QpSolver::Proxqp | QpSolver::Qpoases | QpSolver::Osqp | QpSolver::Daqp
                 )
             );
             ws.clear();
