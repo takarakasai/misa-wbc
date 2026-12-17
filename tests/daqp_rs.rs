@@ -389,3 +389,163 @@ fn fixed_matrices_promise_skips_the_comparison_only() {
         assert_kkt(&p, &b, "after the promise");
     }
 }
+
+/// KKT residuals of `sol`: (stationarity, primal violation, complementarity).
+fn kkt_residuals(p: &Problem, sol: &QpSolution) -> (f64, f64, f64) {
+    let (h, c, ae, be, ai, bi) = p;
+    let x = &sol.x;
+    let stat = h * x + c + ae.transpose() * &sol.lambda_eq + ai.transpose() * &sol.lambda_iq;
+    let mut viol = if ae.nrows() > 0 {
+        (ae * x - be).amax()
+    } else {
+        0.0
+    };
+    let mut comp = 0.0f64;
+    for i in 0..ai.nrows() {
+        let slack = bi[i] - (ai.row(i) * x)[0];
+        viol = viol.max(-slack).max(-sol.lambda_iq[i]);
+        comp = comp.max(sol.lambda_iq[i] * slack.abs());
+    }
+    (stat.amax(), viol, comp)
+}
+
+/// A random problem with a Hessian of rank `rank < n`, bounded by a box.
+fn singular_qp(rng: &mut Lcg, n: usize, rank: usize, me: usize, mi: usize) -> Problem {
+    let g = DMatrix::from_fn(n, rank, |_, _| rng.next());
+    let h = &g * g.transpose();
+    let c = DVector::from_fn(n, |_, _| rng.next());
+    let ae = DMatrix::from_fn(me, n, |_, _| rng.next());
+    let be = DVector::from_fn(me, |_, _| rng.next() * 0.1);
+    let mut ai = DMatrix::zeros(2 * n + mi, n);
+    let mut bi = DVector::zeros(2 * n + mi);
+    for i in 0..n {
+        ai[(i, i)] = 1.0;
+        ai[(n + i, i)] = -1.0;
+        bi[i] = 2.0;
+        bi[n + i] = 2.0;
+    }
+    for i in 0..mi {
+        for j in 0..n {
+            ai[(2 * n + i, j)] = rng.next();
+        }
+        bi[2 * n + i] = rng.next().abs() * 0.5 + 0.3;
+    }
+    (h, c, ae, be, ai, bi)
+}
+
+#[test]
+fn singular_hessians_are_solved_by_proximal_iterations() {
+    let mut rng = Lcg(0x5106);
+    // rank 0 is a linear program
+    for &(n, rank, me, mi) in &[
+        (4, 0, 0, 3),
+        (6, 2, 1, 4),
+        (12, 5, 2, 10),
+        (25, 10, 5, 20),
+        (40, 39, 8, 30),
+    ] {
+        for _ in 0..5 {
+            let p = singular_qp(&mut rng, n, rank, me, mi);
+            let mut objs = Vec::new();
+            for solver in BOTH {
+                let sol = solve(&p, solver, None);
+                let what = format!("{solver:?} n={n} rank={rank}");
+                assert_eq!(
+                    sol.status,
+                    QpStatus::Optimal,
+                    "{what}: {:?}",
+                    sol.diagnostics
+                );
+                let (stat, viol, comp) = kkt_residuals(&p, &sol);
+                let scale = 1.0 + p.1.amax() + sol.lambda_iq.amax() + sol.lambda_eq.amax();
+                assert!(stat < 1e-5 * scale, "{what}: stationarity {stat}");
+                assert!(viol < 1e-7, "{what}: violation {viol}");
+                assert!(comp < 1e-5 * scale, "{what}: complementarity {comp}");
+                objs.push((0.5 * sol.x.transpose() * &p.0 * &sol.x)[0] + p.1.dot(&sol.x));
+            }
+            // The minimiser need not be unique; the optimal value is.
+            assert!(
+                (objs[0] - objs[1]).abs() < 1e-5 * (1.0 + objs[0].abs()),
+                "n={n} rank={rank}: {objs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn singular_hessian_hot_start_and_unbounded() {
+    let mut rng = Lcg(0xBEEF);
+    for solver in BOTH {
+        let mut p = singular_qp(&mut rng, 15, 6, 3, 12);
+        let mut ws = QpWorkspace::new();
+        for t in 0..40 {
+            for v in p.1.iter_mut() {
+                *v += 0.2 * rng.next();
+            }
+            let sol = solve(&p, solver, Some(&mut ws));
+            assert_eq!(sol.status, QpStatus::Optimal, "{solver:?} tick {t}");
+            let (stat, viol, comp) = kkt_residuals(&p, &sol);
+            let scale = 1.0 + p.1.amax() + sol.lambda_iq.amax() + sol.lambda_eq.amax();
+            assert!(
+                stat < 1e-5 * scale && viol < 1e-7 && comp < 1e-5 * scale,
+                "{solver:?} tick {t}: {stat} {viol} {comp}"
+            );
+        }
+    }
+    // min x0 over x1 <= 1: unbounded below along -x0
+    let (n, m) = (2, 1);
+    for block_patience in [0, 2] {
+        let mut s = Daqp::new(Settings {
+            block_patience,
+            ..Default::default()
+        });
+        s.setup(
+            n,
+            m,
+            &[0.0, 0.0, 0.0, 1.0],
+            &[1.0, 0.0],
+            &[0.0, 1.0],
+            &[1.0],
+            &[-1e30],
+        )
+        .unwrap();
+        assert!(s.prox_eps() > 0.0);
+        assert_eq!(s.solve(), Exit::Unbounded);
+        // Bounded once x0 >= -3 is added
+        let mut s = Daqp::new(Settings {
+            block_patience,
+            ..Default::default()
+        });
+        s.setup(
+            2,
+            2,
+            &[0.0, 0.0, 0.0, 1.0],
+            &[1.0, 0.0],
+            &[0.0, 1.0, 1.0, 0.0],
+            &[1.0, 1e30],
+            &[-1e30, -3.0],
+        )
+        .unwrap();
+        assert_eq!(s.solve(), Exit::Optimal);
+        assert!(
+            (s.x()[0] + 3.0).abs() < 1e-7 && s.x()[1].abs() < 1e-6,
+            "{:?}",
+            s.x()
+        );
+        assert!(s.stats().prox_iterations > 0);
+    }
+    // An indefinite Hessian is still refused
+    let mut s = Daqp::new(Settings::default());
+    assert_eq!(
+        s.setup(
+            2,
+            1,
+            &[1.0, 0.0, 0.0, -1.0],
+            &[0.0, 0.0],
+            &[1.0, 0.0],
+            &[1.0],
+            &[-1.0]
+        ),
+        Err(Exit::NonConvex)
+    );
+}

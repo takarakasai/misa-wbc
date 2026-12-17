@@ -41,6 +41,8 @@ const IMMUTABLE: u8 = 4;
 const ZERO_ROW: u8 = 8;
 /// Equality detected from `bl == bu`.
 const AUTO_EQ: u8 = 16;
+/// Dependent on the working set: not a blocking constraint (proximal step).
+const SET_ASIDE: u8 = 32;
 
 const NONE: usize = usize::MAX;
 const INF: f64 = 1e30;
@@ -144,6 +146,14 @@ pub struct Settings {
     pub block_patience: usize,
     /// Upper limit on block iterations per solve.
     pub block_limit: usize,
+    /// Proximal regularisation for a singular `H` (DAQP's `eps_prox`): the
+    /// magnitude is used, and raised to `sqrt(zero_tol)·max|H_ii|` if it is
+    /// smaller. A positive definite `H` is solved without it.
+    pub eps_prox: f64,
+    /// Bound on the stationarity residual `eps·‖x − x_prev‖∞` at which the
+    /// proximal iterations stop; negative selects it automatically (1e-6,
+    /// scaled up with a linear cost above 1e4).
+    pub eta_prox: f64,
     /// Keep columns of `M Mᵀ` between solves while the matrices stay the
     /// same (from the second solve on): a constraint that enters the
     /// working set then needs no products with `M`, and the block phase
@@ -167,6 +177,8 @@ impl Default for Settings {
             block_patience: 0,
             block_limit: 50,
             gram_cache: true,
+            eps_prox: -1e-6,
+            eta_prox: -1.0,
         }
     }
 }
@@ -182,8 +194,11 @@ pub enum Exit {
     Infeasible,
     Cycle,
     IterLimit,
-    /// `H` is not positive definite.
+    /// `H` is not positive semidefinite (or not finite).
     NonConvex,
+    /// The objective is unbounded below on the feasible set (only met with
+    /// a singular `H`).
+    Unbounded,
     /// The equality constraints are linearly dependent and inconsistent
     /// beyond what could be certified as infeasible.
     OverdeterminedInitial,
@@ -209,6 +224,8 @@ pub struct Stats {
     pub block_fallback: bool,
     /// Scans of all constraints (`M u` products).
     pub scans: usize,
+    /// Proximal (outer) iterations; 0 for a positive definite `H`.
+    pub prox_iterations: usize,
     /// Scans done with cached columns of `M Mᵀ` instead.
     pub gram_scans: usize,
     /// Columns of `M Mᵀ` that had to be computed.
@@ -266,6 +283,15 @@ pub struct Daqp {
     gram_hand: usize,
     gram_full: bool,
     solves_since_matrices: usize,
+    // Proximal method (singular H): shift, copies of H and f, previous x
+    prox_eps: f64,
+    last_iterations: usize,
+    hh: Vec<f64>,
+    hmax: f64,
+    f: Vec<f64>,
+    xold: Vec<f64>,
+    pd: Vec<f64>,
+    phd: Vec<f64>,
 }
 
 impl Daqp {
@@ -390,38 +416,78 @@ impl Daqp {
             self.gram_owner.clear();
         }
         self.a.copy_from_slice(&a[..m * n]);
-        // R (upper Cholesky factor of H), in place in the packed rinv
+        // R (upper Cholesky factor of H), in place in the packed rinv. A
+        // singular H is shifted by eps I (and solved by proximal iterations).
         let off = |i: usize| (2 * n - i - 1) * i / 2; // rinv[off(i) + j] = R[i][j], j >= i
+        let zero_tol = self.settings.zero_tol;
+        let hmax = (0..n).map(|i| h[i * n + i].abs()).fold(0.0, f64::max);
+        if !h[..n * n].iter().all(|v| v.is_finite()) {
+            return Err(Exit::NonConvex);
+        }
+        let mut eps = 0.0;
+        let mut tries = 0;
+        loop {
+            let r = &mut self.rinv;
+            for i in 0..n {
+                r[off(i) + i] = h[i * n + i] + eps;
+                for j in i + 1..n {
+                    r[off(i) + j] = 0.5 * (h[i * n + j] + h[j * n + i]);
+                }
+            }
+            let (mut min_piv, mut max_piv) = (f64::INFINITY, 0.0f64);
+            let mut ok = true;
+            for i in 0..n {
+                let tail = &mut r[off(i) + i..];
+                let piv = tail[0];
+                if piv.is_nan() || piv <= zero_tol {
+                    ok = false;
+                    break;
+                }
+                min_piv = min_piv.min(piv);
+                max_piv = max_piv.max(piv);
+                let piv = piv.sqrt();
+                tail[0] = piv;
+                let inv = 1.0 / piv;
+                for x in tail[1..n - i].iter_mut() {
+                    *x *= inv;
+                }
+                // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i
+                let (ri, rest) = tail.split_at_mut(n - i);
+                let mut start = 0;
+                for k in i + 1..n {
+                    let rik = ri[k - i];
+                    let len = n - k;
+                    axmy(&mut rest[start..start + len], rik, &ri[k - i..]);
+                    start += len;
+                }
+            }
+            let rel = if eps > 0.0 { zero_tol.sqrt() } else { zero_tol };
+            if ok && min_piv > rel * max_piv {
+                break;
+            }
+            if eps == 0.0 {
+                eps = self.settings.eps_prox.abs().max(zero_tol.sqrt() * hmax);
+                if eps <= 0.0 {
+                    return Err(Exit::NonConvex);
+                }
+            } else {
+                tries += 1;
+                if tries > 16 {
+                    return Err(Exit::NonConvex);
+                }
+                eps *= 2.0;
+            }
+        }
+        self.prox_eps = eps;
+        self.hmax = hmax;
+        if eps > 0.0 {
+            self.hh.clear();
+            self.hh.extend_from_slice(&h[..n * n]);
+            self.xold.resize(n, 0.0);
+            self.pd.resize(n, 0.0);
+            self.phd.resize(n, 0.0);
+        }
         let r = &mut self.rinv;
-        for i in 0..n {
-            for j in i..n {
-                r[off(i) + j] = h[i * n + j];
-            }
-        }
-        for i in 0..n {
-            let (head, tail) = r.split_at_mut(off(i) + i);
-            let ri = &mut tail[..n - i]; // R[i][i..n]
-            let piv = ri[0];
-            if piv.is_nan() || piv <= 0.0 || !piv.is_finite() {
-                return Err(Exit::NonConvex);
-            }
-            let piv = piv.sqrt();
-            ri[0] = piv;
-            let inv = 1.0 / piv;
-            for x in ri[1..].iter_mut() {
-                *x *= inv;
-            }
-            let _ = head;
-            // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i
-            let (ri, rest) = tail.split_at_mut(n - i);
-            let mut start = 0;
-            for k in i + 1..n {
-                let rik = ri[k - i];
-                let len = n - k;
-                axmy(&mut rest[start..start + len], rik, &ri[k - i..]);
-                start += len;
-            }
-        }
         // Invert R in place (upper triangular, row by row from the bottom):
         // Rinv[i][i] = 1/R[i][i]; Rinv[i][j] = -(sum_{k=i+1..=j} R[i][k] Rinv[k][j]) / R[i][i]
         for i in (0..n).rev() {
@@ -450,12 +516,11 @@ impl Daqp {
         for i in 0..n {
             let row = &r[off(i) + i..off(i) + n];
             hinv_max = hinv_max.max(dot(row, row));
-            hmax = hmax.max(h[i * n + i]);
+            hmax = hmax.max(h[i * n + i] + eps);
         }
         self.ill_conditioned = hinv_max * hmax > REFINE_COND;
 
         // M = A Rinv, normalised
-        let zero_tol = self.settings.zero_tol;
         for row in 0..m {
             let ar = &self.a[row * n..(row + 1) * n];
             let mr = &mut self.mm[row * n..(row + 1) * n];
@@ -494,6 +559,8 @@ impl Daqp {
         self.ready = false;
         self.bu.copy_from_slice(&bu[..m]);
         self.bl.copy_from_slice(&bl[..m]);
+        self.f.clear();
+        self.f.extend_from_slice(&f[..n]);
         // Bounds: trivially infeasible, zero rows, equalities
         let (ptol, ztol) = (self.settings.primal_tol, self.settings.zero_tol);
         for i in 0..m {
@@ -554,13 +621,16 @@ impl Daqp {
             return Exit::Infeasible;
         }
         self.noise_floor = false;
-        let mut exit = if self.settings.block_patience > 0 && self.block_phase() {
-            Exit::Optimal
+        let mut exit = if self.prox_eps > 0.0 {
+            self.prox()
         } else {
-            self.ldp()
+            let e = self.inner_solve();
+            if e.is_solved() {
+                self.ldp2qp_solution();
+            }
+            e
         };
         if exit.is_solved() {
-            self.ldp2qp_solution();
             self.refine_primal();
             if self.noise_floor && self.violates_hard() {
                 exit = Exit::OptimalInexact;
@@ -568,6 +638,192 @@ impl Daqp {
         }
         self.solves_since_matrices += 1;
         exit
+    }
+
+    fn inner_solve(&mut self) -> Exit {
+        if self.settings.block_patience > 0 && self.block_phase() {
+            Exit::Optimal
+        } else {
+            self.ldp()
+        }
+    }
+
+    /// The shift of `H` in use: 0 for a positive definite `H`, otherwise
+    /// the problem is solved by proximal iterations on `H + eps I`.
+    pub fn prox_eps(&self) -> f64 {
+        self.prox_eps
+    }
+
+    // ─── Proximal iterations for a singular H (daqp_prox) ───────────────
+    //
+    // x_{k+1} = argmin ½x'Hx + f'x + eps/2 ‖x − x_k‖² over the constraints,
+    // each an LDP with the factors of H + eps I and v = R'⁻¹(f − eps x_k).
+    // The fixed point solves the original problem; the latest x (kept
+    // between solves) is the first centre. When the working set did not
+    // change, x is moved along the step x_{k+1} − x_k to the minimiser of
+    // the original objective or to the first blocking constraint.
+    // Not ported: the semi-proximal variant for diagonal H, the adaptive
+    // eps and the projected (face) steps.
+
+    fn prox(&mut self) -> Exit {
+        let (n, m) = (self.n, self.m);
+        let eps = self.prox_eps;
+        if !self.x.iter().all(|v| v.is_finite()) {
+            self.x.fill(0.0);
+        }
+        let eta = if self.settings.eta_prox < 0.0 {
+            let fmax = self.f.iter().fold(1e4f64, |a, v| a.max(v.abs()));
+            1e-6 * fmax / 1e4
+        } else {
+            self.settings.eta_prox
+        };
+        let tol_stat = eta / eps;
+        let limit = self.settings.iter_limit;
+        let mut s_prev = -1.0;
+        let mut center_relaxed = false;
+        let off = |i: usize| (2 * n - i - 1) * i / 2;
+        while self.stats.iterations < limit && self.stats.prox_iterations < limit {
+            // v = R'^-1 (f - eps x), d = S b + M v
+            self.v.fill(0.0);
+            for j in 0..n {
+                let g = self.f[j] - eps * self.x[j];
+                if g != 0.0 {
+                    axmy(&mut self.v[j..], -g, &self.rinv[off(j) + j..off(j) + n]);
+                }
+            }
+            self.reuse_ind = 0;
+            for i in 0..m {
+                let mv = dot(&self.mm[i * n..(i + 1) * n], &self.v);
+                self.dupper[i] = self.bu[i] * self.scaling[i] + mv;
+                self.dlower[i] = self.bl[i] * self.scaling[i] + mv;
+            }
+            self.xold.copy_from_slice(&self.x);
+            self.stats.prox_iterations += 1;
+            let ch0 = self.stats.block_changes;
+            self.last_iterations = 0;
+            let exit = self.inner_solve();
+            if !exit.is_solved() {
+                return exit;
+            }
+            self.ldp2qp_solution();
+            let unchanged = self.stats.block_changes == ch0 && self.last_iterations <= 1;
+            let converged = self
+                .x
+                .iter()
+                .zip(&self.xold)
+                .all(|(a, b)| (a - b).abs() <= tol_stat);
+            if converged {
+                if center_relaxed {
+                    // Confirm from the iterate of an inner solve
+                    center_relaxed = false;
+                    continue;
+                }
+                return exit;
+            }
+            center_relaxed = false;
+            if !unchanged {
+                s_prev = -1.0;
+            } else if self.n_active < n {
+                match self.prox_step(&mut s_prev) {
+                    Some(moved) => center_relaxed = moved,
+                    None => return Exit::Unbounded,
+                }
+            }
+        }
+        Exit::IterLimit
+    }
+
+    /// Move `x` along `d = x − xold`: to the minimiser of the objective
+    /// along `d`, or to the first blocking constraint, which joins the
+    /// working set. `None` for a descent direction without curvature that
+    /// nothing blocks.
+    fn prox_step(&mut self, s_prev: &mut f64) -> Option<bool> {
+        let (n, m) = (self.n, self.m);
+        let (mut moved, mut skipped, mut first) = (false, false, true);
+        loop {
+            // Step length -g'd / d'Hd
+            for i in 0..n {
+                self.pd[i] = self.x[i] - self.xold[i];
+            }
+            mat_vec(&self.hh, n, &self.pd, &mut self.phd);
+            let mut gd = dot(&self.f, &self.pd) + dot(&self.x, &self.phd);
+            let dhd = dot(&self.pd, &self.phd);
+            let dd = dot(&self.pd, &self.pd);
+            if gd.is_nan() {
+                gd = 0.0;
+            }
+            if gd >= 0.0 {
+                break;
+            }
+            let mut s = if dhd > self.settings.zero_tol * self.hmax * dd {
+                -gd / dhd
+            } else {
+                INF
+            };
+            if first {
+                // Lagged (Barzilai-Borwein) step length
+                let exact = s;
+                if exact < INF && *s_prev >= 0.0 {
+                    s = s_prev.min(2.0 * exact);
+                }
+                *s_prev = if exact < INF { exact } else { -1.0 };
+                first = false;
+            }
+            // First inactive constraint that blocks x + s d
+            let (mut ind, mut lower) = (NONE, false);
+            for i in 0..m {
+                if self.sense[i] & (ACTIVE | IMMUTABLE | SET_ASIDE) != 0 {
+                    continue;
+                }
+                let a = &self.a[i * n..(i + 1) * n];
+                let ad = dot(a, &self.pd);
+                let sb = if ad > 0.0 && self.bu[i] < INF {
+                    (self.bu[i] - dot(a, &self.x)) / ad
+                } else if ad < 0.0 && self.bl[i] > -INF {
+                    (self.bl[i] - dot(a, &self.x)) / ad
+                } else {
+                    continue;
+                };
+                if sb < s {
+                    s = sb;
+                    lower = ad < 0.0;
+                    ind = i;
+                }
+            }
+            if ind == NONE {
+                if s < INF {
+                    axmy(&mut self.x, -s, &self.pd);
+                    moved = true;
+                } else {
+                    return None;
+                }
+                break;
+            }
+            *s_prev = -1.0;
+            if s >= 0.0 {
+                axmy(&mut self.x, -s, &self.pd);
+            }
+            moved = true;
+            if lower {
+                self.sense[ind] |= LOWER;
+            } else {
+                self.sense[ind] &= !LOWER;
+            }
+            self.add_constraint(ind, if lower { -1.0 } else { 1.0 });
+            if self.sing_ind == NONE {
+                break;
+            }
+            // Linearly dependent on the working set: set it aside
+            let id = self.drop_singular_last();
+            self.sense[id] |= SET_ASIDE;
+            skipped = true;
+        }
+        if skipped {
+            for s in self.sense.iter_mut() {
+                *s &= !SET_ASIDE;
+            }
+        }
+        Some(moved)
     }
 
     // ─── Main loop (daqp_ldp) ────────────────────────────────────────────
@@ -700,7 +956,8 @@ impl Daqp {
             }
             iter += 1;
         }
-        self.stats.iterations = iter;
+        self.last_iterations = iter;
+        self.stats.iterations += iter;
         exit
     }
 
