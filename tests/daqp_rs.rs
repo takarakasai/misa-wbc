@@ -780,3 +780,97 @@ fn bit_comparison_and_finiteness_helpers() {
     }
     assert!(same_bits(&[], &[]) && all_finite(&[]));
 }
+
+/// Soft constraints (`Daqp::set_soft`) give the same `x` as the QP with one
+/// explicit slack per soft row (`H` block `1/ρ`, `bl - s ≤ a x ≤ bu + s`,
+/// `s ≥ 0`), for positive definite and singular `H`, cold and warm.
+#[test]
+fn soft_constraints_match_explicit_slacks() {
+    let mut rng = Lcg(0x5eed_50f7);
+    for trial in 0..40 {
+        let (n, mh, ms) = (6, 2, 5);
+        let singular = trial % 2 == 1;
+        let rank = if singular { n - 2 } else { n };
+        let g = DMatrix::from_fn(n, rank, |_, _| rng.next());
+        let h = &g * g.transpose() + DMatrix::identity(n, n) * if singular { 0.0 } else { 0.1 };
+        let mut d_soft = Daqp::new(Settings::default());
+        let mut d_expl = Daqp::new(Settings::default());
+        let rho: Vec<f64> = (0..ms).map(|_| 0.05 + rng.next().abs()).collect();
+        for step in 0..3 {
+            let f = DVector::from_fn(n, |_, _| 3.0 * rng.next());
+            let a = DMatrix::from_fn(mh + ms, n, |_, _| rng.next());
+            let bu: Vec<f64> = (0..mh + ms).map(|_| 0.2 + rng.next().abs()).collect();
+            let bl: Vec<f64> = bu.iter().map(|b| -b).collect();
+            let rm = |m: &DMatrix<f64>| m.transpose().as_slice().to_vec();
+            // Soft form: n variables, rows mh.. soft.
+            let m = mh + ms;
+            if step == 0 {
+                d_soft.setup(n, m, &rm(&h), f.as_slice(), &rm(&a), &bu, &bl).unwrap();
+                let mut w = vec![0.0; mh];
+                w.extend(&rho);
+                d_soft.set_soft(&w);
+            } else {
+                d_soft.update_matrices(&rm(&h), &rm(&a)).unwrap();
+                d_soft.update_vectors(f.as_slice(), &bu, &bl).unwrap();
+            }
+            // Explicit form: x = [x; s], rows: hard, a x - s ≤ bu, a x + s ≥ bl, s ≥ 0.
+            let ne = n + ms;
+            let mut he = DMatrix::zeros(ne, ne);
+            he.view_mut((0, 0), (n, n)).copy_from(&h);
+            let mut fe = vec![0.0; ne];
+            fe[..n].copy_from_slice(f.as_slice());
+            for i in 0..ms {
+                he[(n + i, n + i)] = 1.0 / rho[i];
+            }
+            let me = mh + 3 * ms;
+            let mut ae = DMatrix::zeros(me, ne);
+            let (mut bue, mut ble) = (vec![1e30; me], vec![-1e30; me]);
+            for r in 0..mh {
+                ae.view_mut((r, 0), (1, n)).copy_from(&a.row(r));
+                bue[r] = bu[r];
+                ble[r] = bl[r];
+            }
+            for i in 0..ms {
+                let (ru, rl, rs) = (mh + i, mh + ms + i, mh + 2 * ms + i);
+                ae.view_mut((ru, 0), (1, n)).copy_from(&a.row(mh + i));
+                ae[(ru, n + i)] = -1.0;
+                bue[ru] = bu[mh + i];
+                ae.view_mut((rl, 0), (1, n)).copy_from(&a.row(mh + i));
+                ae[(rl, n + i)] = 1.0;
+                ble[rl] = bl[mh + i];
+                ae[(rs, n + i)] = 1.0;
+                ble[rs] = 0.0;
+            }
+            if step == 0 {
+                d_expl.setup(ne, me, &rm(&he), &fe, &rm(&ae), &bue, &ble).unwrap();
+            } else {
+                d_expl.update_matrices(&rm(&he), &rm(&ae)).unwrap();
+                d_expl.update_vectors(&fe, &bue, &ble).unwrap();
+            }
+            let es = d_soft.solve();
+            let ee = d_expl.solve();
+            assert!(es.is_solved() && ee.is_solved(), "trial {trial} step {step}: {es:?} {ee:?}");
+            // Same objective (x may differ along the null space of a singular H).
+            let obj = |x: &[f64]| {
+                let x = DVector::from_column_slice(&x[..n]);
+                let ax = &a * &x;
+                let mut o = 0.5 * (x.transpose() * &h * &x)[(0, 0)] + f.dot(&x);
+                for i in 0..ms {
+                    let v = (ax[mh + i] - bu[mh + i]).max(bl[mh + i] - ax[mh + i]).max(0.0);
+                    o += 0.5 * v * v / rho[i];
+                }
+                o
+            };
+            let (os, oe) = (obj(d_soft.x()), obj(d_expl.x()));
+            assert!(
+                (os - oe).abs() <= 1e-6 * (1.0 + oe.abs()),
+                "trial {trial} step {step}: soft {os} explicit {oe}"
+            );
+            if !singular {
+                for k in 0..n {
+                    assert!((d_soft.x()[k] - d_expl.x()[k]).abs() < 1e-6, "trial {trial} step {step} x[{k}]");
+                }
+            }
+        }
+    }
+}
