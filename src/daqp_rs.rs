@@ -93,6 +93,38 @@ fn solve_lt(l: &[f64], x: &mut [f64], n: usize) {
     }
 }
 
+/// `out ← M x` for the row-major `M` with rows of length `n` (four rows at
+/// a time, to reuse `x`).
+fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
+    if n == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let x = &x[..n];
+    let mut rows = mm.chunks_exact(4 * n);
+    let mut o4 = out.chunks_exact_mut(4);
+    for (blk, o) in (&mut rows).zip(&mut o4) {
+        let (m0, rest) = blk.split_at(n);
+        let (m1, rest) = rest.split_at(n);
+        let (m2, m3) = rest.split_at(n);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..n {
+            let xk = x[k];
+            s0 += m0[k] * xk;
+            s1 += m1[k] * xk;
+            s2 += m2[k] * xk;
+            s3 += m3[k] * xk;
+        }
+        o[0] = s0;
+        o[1] = s1;
+        o[2] = s2;
+        o[3] = s3;
+    }
+    for (row, o) in rows.remainder().chunks_exact(n).zip(o4.into_remainder()) {
+        *o = dot(row, x);
+    }
+}
+
 /// Solver settings (DAQP's defaults).
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -112,6 +144,11 @@ pub struct Settings {
     pub block_patience: usize,
     /// Upper limit on block iterations per solve.
     pub block_limit: usize,
+    /// Keep columns of `M Mᵀ` between solves while the matrices stay the
+    /// same (from the second solve on): a constraint that enters the
+    /// working set then needs no products with `M`, and the block phase
+    /// scans the constraints in `m·|W|` instead of `m·n`.
+    pub gram_cache: bool,
 }
 
 impl Default for Settings {
@@ -129,6 +166,7 @@ impl Default for Settings {
             refactor_tol: 1e-9,
             block_patience: 0,
             block_limit: 50,
+            gram_cache: true,
         }
     }
 }
@@ -171,6 +209,10 @@ pub struct Stats {
     pub block_fallback: bool,
     /// Scans of all constraints (`M u` products).
     pub scans: usize,
+    /// Scans done with cached columns of `M Mᵀ` instead.
+    pub gram_scans: usize,
+    /// Columns of `M Mᵀ` that had to be computed.
+    pub gram_misses: usize,
 }
 
 /// Workspace of the solver. Keeps the LDP, the working set and its LDLᵀ
@@ -217,6 +259,13 @@ pub struct Daqp {
     stats: Stats,
     block_rm: Vec<usize>,
     block_cand: Vec<(f64, usize, bool)>,
+    // Cached columns of M M' (slot -> column of length m)
+    gram: Vec<f64>,
+    gram_slot: Vec<usize>,
+    gram_owner: Vec<usize>,
+    gram_hand: usize,
+    gram_full: bool,
+    solves_since_matrices: usize,
 }
 
 impl Daqp {
@@ -316,6 +365,9 @@ impl Daqp {
         self.scratch.resize(cap.max(n), 0.0);
         self.scratch2.resize(cap.max(n), 0.0);
         self.ws.resize(cap, 0);
+        self.gram_slot.clear();
+        self.gram_slot.resize(m, NONE);
+        self.gram_owner.clear();
         self.reset_workspace();
         self.update_matrices(h, a)?;
         self.update_vectors(f, bu, bl)?;
@@ -331,6 +383,12 @@ impl Daqp {
     pub fn update_matrices(&mut self, h: &[f64], a: &[f64]) -> Result<(), Exit> {
         let (n, m) = (self.n, self.m);
         self.ready = false;
+        self.solves_since_matrices = 0;
+        self.gram_full = false;
+        if !self.gram_owner.is_empty() {
+            self.gram_slot.fill(NONE);
+            self.gram_owner.clear();
+        }
         self.a.copy_from_slice(&a[..m * n]);
         // R (upper Cholesky factor of H), in place in the packed rinv
         let off = |i: usize| (2 * n - i - 1) * i / 2; // rinv[off(i) + j] = R[i][j], j >= i
@@ -508,6 +566,7 @@ impl Daqp {
                 exit = Exit::OptimalInexact;
             }
         }
+        self.solves_since_matrices += 1;
         exit
     }
 
@@ -759,19 +818,30 @@ impl Daqp {
         let n = self.n;
         let k = self.n_active;
         let ns = arsum(k);
-        let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
-        let mut sum = dot(mi, mi);
+        let mut sum;
+        if self.gram_on() {
+            // l <- M_W m from the cached column of M M'
+            let m = self.m;
+            let slot = self.gram_col(add_ind);
+            let col = &self.gram[slot * m..(slot + 1) * m];
+            sum = col[add_ind];
+            for i in 0..k {
+                self.l[ns + i] = col[self.ws[i]];
+            }
+        } else {
+            let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
+            sum = dot(mi, mi);
+            for i in 0..k {
+                let id = self.ws[i];
+                self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
+            }
+        }
         self.d[k] = sum;
         if k == 0 {
             if sum < self.settings.sing_tol {
                 self.sing_ind = 0;
             }
             return;
-        }
-        // l <- M_W m
-        for i in 0..k {
-            let id = self.ws[i];
-            self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
         }
         // Forward substitution: l <- L \ l
         {
@@ -947,35 +1017,82 @@ impl Daqp {
 
     /// mu = M u for all constraints.
     fn compute_mu(&mut self) {
-        let n = self.n;
         self.stats.scans += 1;
-        if n == 0 {
-            self.mu.fill(0.0);
+        mat_vec(&self.mm, self.n, &self.u, &mut self.mu);
+    }
+
+    // ─── Cached columns of M M' ──────────────────────────────────────────
+
+    #[inline]
+    fn gram_on(&self) -> bool {
+        self.settings.gram_cache && (self.gram_full || self.solves_since_matrices >= 1)
+    }
+
+    /// Compute all of `M Mᵀ` now (`m²` numbers, `m²·n` operations), for
+    /// matrices that will stay: no solve then pays for a column, from the
+    /// first one on. Dropped by [`Daqp::update_matrices`].
+    pub fn precompute_gram(&mut self) {
+        let (n, m) = (self.n, self.m);
+        if !self.ready || self.gram_full {
             return;
         }
-        let u = &self.u[..n];
-        let mut rows = self.mm.chunks_exact(4 * n);
-        let mut out = self.mu.chunks_exact_mut(4);
-        for (blk, o) in (&mut rows).zip(&mut out) {
-            let (m0, rest) = blk.split_at(n);
-            let (m1, rest) = rest.split_at(n);
-            let (m2, m3) = rest.split_at(n);
-            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-            for k in 0..n {
-                let uk = u[k];
-                s0 += m0[k] * uk;
-                s1 += m1[k] * uk;
-                s2 += m2[k] * uk;
-                s3 += m3[k] * uk;
+        self.gram.clear();
+        self.gram.resize(m * m, 0.0);
+        self.gram_owner.clear();
+        self.gram_owner.extend(0..m);
+        for id in 0..m {
+            self.gram_slot[id] = id;
+            mat_vec(
+                &self.mm,
+                n,
+                &self.mm[id * n..(id + 1) * n],
+                &mut self.gram[id * m..(id + 1) * m],
+            );
+        }
+        self.gram_full = true;
+    }
+
+    /// Whether all of `M Mᵀ` is held (see [`Daqp::precompute_gram`]).
+    pub fn gram_is_full(&self) -> bool {
+        self.gram_full
+    }
+
+    /// Slot of column `id` of M M', computed if it is not cached. A column
+    /// of a constraint outside the working set may be evicted for it.
+    fn gram_col(&mut self, id: usize) -> usize {
+        let slot = self.gram_slot[id];
+        if slot != NONE {
+            return slot;
+        }
+        let (n, m) = (self.n, self.m);
+        let cap = m.min(2 * (n + 2));
+        debug_assert!(!self.gram_full);
+        if self.gram.len() < cap * m {
+            self.gram.resize(cap * m, 0.0);
+        }
+        let slot = if self.gram_owner.len() < cap {
+            self.gram_owner.push(id);
+            self.gram_owner.len() - 1
+        } else {
+            loop {
+                self.gram_hand = (self.gram_hand + 1) % cap;
+                let owner = self.gram_owner[self.gram_hand];
+                if self.sense[owner] & ACTIVE == 0 {
+                    self.gram_slot[owner] = NONE;
+                    self.gram_owner[self.gram_hand] = id;
+                    break self.gram_hand;
+                }
             }
-            o[0] = s0;
-            o[1] = s1;
-            o[2] = s2;
-            o[3] = s3;
-        }
-        for (row, o) in rows.remainder().chunks_exact(n).zip(out.into_remainder()) {
-            *o = dot(row, u);
-        }
+        };
+        self.gram_slot[id] = slot;
+        self.stats.gram_misses += 1;
+        mat_vec(
+            &self.mm,
+            n,
+            &self.mm[id * n..(id + 1) * n],
+            &mut self.gram[slot * m..(slot + 1) * m],
+        );
+        slot
     }
 
     fn noise(&self) -> f64 {
@@ -1292,13 +1409,42 @@ impl Daqp {
         let mut best = f64::INFINITY;
         let mut stall = 0;
         let mut optimal = false;
+        let gram = self.gram_on();
         let mut rm = std::mem::take(&mut self.block_rm);
         let mut cand = std::mem::take(&mut self.block_cand);
         for _ in 0..self.settings.block_limit {
             self.compute_csp();
-            self.compute_primal_and_fval();
-            self.compute_mu();
             let na = self.n_active;
+            if gram {
+                // mu = M u = -(M M')_W lam_star from the cached columns
+                self.stats.gram_scans += 1;
+                self.mu.fill(0.0);
+                let mut i = 0;
+                // Four columns per pass over mu
+                while i + 4 <= na {
+                    let c: [usize; 4] = std::array::from_fn(|q| self.gram_col(self.ws[i + q]) * m);
+                    let l = &self.lam_star[i..i + 4];
+                    let g = &self.gram;
+                    let (g0, g1) = (&g[c[0]..c[0] + m], &g[c[1]..c[1] + m]);
+                    let (g2, g3) = (&g[c[2]..c[2] + m], &g[c[3]..c[3] + m]);
+                    for (j, mu) in self.mu.iter_mut().enumerate() {
+                        *mu -= (l[0] * g0[j] + l[1] * g1[j]) + (l[2] * g2[j] + l[3] * g3[j]);
+                    }
+                    i += 4;
+                }
+                while i < na {
+                    let slot = self.gram_col(self.ws[i]);
+                    axmy(
+                        &mut self.mu,
+                        self.lam_star[i],
+                        &self.gram[slot * m..(slot + 1) * m],
+                    );
+                    i += 1;
+                }
+            } else {
+                self.compute_primal_and_fval();
+                self.compute_mu();
+            }
             let mut merit = 0.0;
             rm.clear();
             for i in 0..na {
@@ -1386,6 +1532,9 @@ impl Daqp {
         self.block_cand = cand;
         let na = self.n_active;
         if optimal {
+            if gram {
+                self.compute_primal_and_fval();
+            }
             let min_d = self.d[..na].iter().copied().fold(f64::INFINITY, f64::min);
             if min_d >= REFINE_PIVOT && !self.inconsistent_dual() {
                 self.lam[..na].copy_from_slice(&self.lam_star[..na]);

@@ -273,3 +273,119 @@ fn two_sided_constraints_through_the_slice_api() {
         assert!(s.working_set().is_empty());
     }
 }
+
+/// One problem with fixed matrices and drifting vectors, through the slice
+/// API: constraints `|x_i| <= 1` and random two-sided rows.
+fn fixed_matrix_sequence(n: usize, m: usize, ticks: usize) -> (Vec<f64>, Vec<f64>, Vec<Vec<f64>>) {
+    let mut rng = Lcg(77);
+    let g = DMatrix::from_fn(n, n, |_, _| rng.next());
+    let h = &g * g.transpose() + DMatrix::identity(n, n);
+    let mut a = vec![0.0; m * n];
+    for i in 0..m {
+        if i < n {
+            a[i * n + i] = 1.0;
+        } else {
+            for j in 0..n {
+                a[i * n + j] = rng.next();
+            }
+        }
+    }
+    let mut f = vec![0.0; n];
+    let fs = (0..ticks)
+        .map(|_| {
+            for v in f.iter_mut() {
+                *v = 0.8 * *v + 6.0 * rng.next();
+            }
+            f.clone()
+        })
+        .collect();
+    (h.transpose().as_slice().to_vec(), a, fs)
+}
+
+#[test]
+fn gram_cache_gives_the_same_iterates() {
+    let (n, m) = (12, 40);
+    let (h, a, fs) = fixed_matrix_sequence(n, m, 60);
+    let (bu, bl) = (vec![1.0; m], vec![-1.0; m]);
+    for block in [0, 2] {
+        let mut solvers = [true, false].map(|gram_cache| {
+            let mut s = Daqp::new(Settings {
+                gram_cache,
+                block_patience: block,
+                ..Default::default()
+            });
+            s.setup(n, m, &h, &fs[0], &a, &bu, &bl).unwrap();
+            s
+        });
+        let (mut used, mut active) = (0, 0);
+        for (t, f) in fs.iter().enumerate() {
+            let mut xs = Vec::new();
+            for s in solvers.iter_mut() {
+                s.update_vectors(f, &bu, &bl).unwrap();
+                assert_eq!(s.solve(), Exit::Optimal, "block {block} tick {t}");
+                xs.push(s.x().to_vec());
+            }
+            for (p, q) in xs[0].iter().zip(&xs[1]) {
+                assert!((p - q).abs() < 1e-9, "block {block} tick {t}: {p} vs {q}");
+            }
+            let (with, without) = (solvers[0].stats(), solvers[1].stats());
+            assert_eq!(
+                with.iterations, without.iterations,
+                "block {block} tick {t}"
+            );
+            assert_eq!(without.gram_scans + without.gram_misses, 0);
+            used += with.gram_scans + with.gram_misses;
+            active += solvers[0].working_set().len();
+            if block > 0 && t > 0 {
+                assert_eq!(with.scans, usize::from(with.block_fallback) * with.scans);
+            }
+        }
+        assert!(active > 0, "the sequence should activate constraints");
+        assert!(used > 0, "the cache should have been used");
+        // New matrices drop the cache: the next solve does not use it.
+        let s = &mut solvers[0];
+        let mut a2 = a.clone();
+        a2[(m - 1) * n] += 0.5;
+        s.update_matrices(&h, &a2).unwrap();
+        s.update_vectors(&fs[1], &bu, &bl).unwrap();
+        assert_eq!(s.solve(), Exit::Optimal);
+        assert_eq!(s.stats().gram_scans + s.stats().gram_misses, 0);
+        let mut fresh = Daqp::new(Settings {
+            block_patience: block,
+            ..Default::default()
+        });
+        fresh.setup(n, m, &h, &fs[1], &a2, &bu, &bl).unwrap();
+        assert_eq!(fresh.solve(), Exit::Optimal);
+        for (p, q) in s.x().iter().zip(fresh.x()) {
+            assert!((p - q).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn fixed_matrices_promise_skips_the_comparison_only() {
+    let mut rng = Lcg(5);
+    let base = random_qp(&mut rng, 10, 2, 30);
+    for solver in [QpSolver::DaqpRs, QpSolver::DaqpRsBlock] {
+        let (mut plain, mut fixed) = (QpWorkspace::new(), QpWorkspace::new());
+        fixed.set_matrices_fixed(true);
+        let mut p = base.clone();
+        for t in 0..30 {
+            for v in p.1.iter_mut() {
+                *v += 0.4 * rng.next();
+            }
+            let a = solve(&p, solver, Some(&mut plain));
+            let b = solve(&p, solver, Some(&mut fixed));
+            assert_eq!(a.status, QpStatus::Optimal, "{solver:?} tick {t}");
+            assert_eq!(b.status, QpStatus::Optimal, "{solver:?} tick {t}");
+            assert_kkt(&p, &b, "fixed");
+            assert!((&a.x - &b.x).amax() < 1e-9, "{solver:?} tick {t}");
+        }
+        // Withdrawing the promise makes a changed matrix count again.
+        fixed.set_matrices_fixed(false);
+        p.4[(0, 0)] += 0.3;
+        let b = solve(&p, solver, Some(&mut fixed));
+        assert_eq!(b.status, QpStatus::Optimal);
+        assert_kkt(&p, &b, "after the promise");
+    }
+}

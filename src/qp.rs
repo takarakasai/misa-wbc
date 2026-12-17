@@ -259,6 +259,7 @@ pub struct QpWorkspace {
     ipm_z: Option<DVector<f64>>,
     ipm_y: Option<DVector<f64>>,
     daqp_rs: Option<Box<DaqpRsState>>,
+    matrices_fixed: bool,
     #[cfg(any(
         feature = "proxqp",
         feature = "eiquadprog",
@@ -360,6 +361,7 @@ impl QpWorkspace {
         self.ipm_z = None;
         self.ipm_y = None;
         self.daqp_rs = None;
+        self.matrices_fixed = false;
         #[cfg(any(
             feature = "proxqp",
             feature = "eiquadprog",
@@ -1525,6 +1527,20 @@ impl QpWorkspace {
     pub fn daqp_rs_stats(&self) -> Option<crate::daqp_rs::Stats> {
         self.daqp_rs.as_ref().map(|s| s.solver.stats())
     }
+    /// Promise that `H` and the constraint matrices passed with this
+    /// workspace are the same on every call from now on (only the vectors
+    /// change), until this is set to false again or the workspace is
+    /// cleared. [`QpSolver::DaqpRs`] / [`QpSolver::DaqpRsBlock`] then skip
+    /// comparing the matrices with the previous ones, which for a large
+    /// constraint matrix costs as much as the solve, and compute all of
+    /// `M Mᵀ` once, on the first call (`m²` numbers, `m²·n` operations: that
+    /// call is slower), so that later solves scan the constraints and
+    /// extend the working set from it. Other backends ignore
+    /// it. Calling with changed matrices while this is set solves the old
+    /// problem with the new vectors.
+    pub fn set_matrices_fixed(&mut self, fixed: bool) {
+        self.matrices_fixed = fixed;
+    }
     /// Size of the working set after the latest solve of the DAQP port.
     pub fn daqp_rs_active(&self) -> Option<usize> {
         self.daqp_rs.as_ref().map(|s| s.solver.working_set().len())
@@ -1593,6 +1609,10 @@ fn solve_qp_daqp_rs(
         return sol;
     }
     let t0 = Instant::now();
+    let fixed = workspace.as_ref().is_some_and(|w| w.matrices_fixed);
+    static GRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let gram_cache =
+        *GRAM.get_or_init(|| std::env::var("MISA_DAQP_RS_GRAM").map_or(true, |v| v != "0"));
     let mut local;
     let (st, persistent): (&mut DaqpRsState, bool) = match workspace {
         Some(ws) => (ws.daqp_rs.get_or_insert_with(Default::default), true),
@@ -1603,6 +1623,7 @@ fn solve_qp_daqp_rs(
     };
     st.solver.settings.primal_tol = config.feasibility_tol;
     st.solver.settings.iter_limit = config.max_iters;
+    st.solver.settings.gram_cache = gram_cache;
     st.solver.settings.block_patience = if config.solver == QpSolver::DaqpRsBlock {
         2
     } else {
@@ -1623,10 +1644,15 @@ fn solve_qp_daqp_rs(
         st.f.resize(n, 0.0);
     }
     // The matrices are compared in nalgebra's (column-major) layout; only a
-    // changed one is copied into the row-major A = [Ae; Ai].
+    // changed one is copied into the row-major A = [Ae; Ai]. With the
+    // caller's promise that they are fixed, they are not looked at again.
+    let skip_compare = fixed && reused;
     let mut a_changed = !reused;
     for (src, cm, row0) in [(ae, &mut st.ae_cm, 0), (ai, &mut st.ai_cm, me)] {
         let Some(src) = src else { continue };
+        if skip_compare {
+            continue;
+        }
         assert_eq!(
             src.ncols(),
             n,
@@ -1652,7 +1678,7 @@ fn solve_qp_daqp_rs(
     if let Some(bi) = bi {
         st.bu[me..].copy_from_slice(bi.as_slice());
     }
-    let h_changed = !reused || st.h.as_slice() != h.as_slice();
+    let h_changed = !skip_compare && (!reused || st.h.as_slice() != h.as_slice());
     if h_changed {
         st.h.clear();
         st.h.extend_from_slice(h.as_slice());
@@ -1671,6 +1697,10 @@ fn solve_qp_daqp_rs(
     } else {
         st.solver.update_vectors(&st.f, &st.bu, &st.bl)
     };
+    // Matrices promised to stay: all of M M' is worth computing once.
+    if fixed && persistent && gram_cache && res.is_ok() {
+        st.solver.precompute_gram();
+    }
     let update_ns = t1.elapsed().as_nanos() as u64;
     let t2 = Instant::now();
     let exit = match res {

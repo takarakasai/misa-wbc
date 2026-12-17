@@ -34,6 +34,10 @@
 //! `daqp_rs` is the crate's Rust port of DAQP's dense core and
 //! `daqp_rs_block` the same with block exchanges; with `BLOCK_STATS=1` their
 //! iteration counters and time split are printed for the warm runs.
+//! `daqp_rs_fixed` / `daqp_rs_block_fixed` also promise fixed matrices to
+//! the workspace (`QpWorkspace::set_matrices_fixed`) in the scenarios where
+//! the matrices never change; `MISA_DAQP_RS_GRAM=0` turns off the port's
+//! cache of `M Mᵀ` columns.
 //!
 //! Per scenario × backend × mode (cold = no workspace, warm = one
 //! persistent [`QpWorkspace`] across the sequence; each stops after
@@ -602,6 +606,8 @@ fn available() -> Vec<(&'static str, QpSolver)> {
         ("admm", QpSolver::Admm),
         ("daqp_rs", QpSolver::DaqpRs),
         ("daqp_rs_block", QpSolver::DaqpRsBlock),
+        ("daqp_rs_fixed", QpSolver::DaqpRs),
+        ("daqp_rs_block_fixed", QpSolver::DaqpRsBlock),
     ];
     if cfg!(feature = "clarabel") {
         v.push(("clarabel", QpSolver::Clarabel));
@@ -678,10 +684,20 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
 fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], warm: bool) -> Row {
     let cfg = config(solver.1);
     let mut ws = QpWorkspace::new();
+    // The `_fixed` variants promise fixed matrices to the workspace, in the
+    // scenarios where that is true (elsewhere they run like the plain ones).
+    if solver.0.ends_with("_fixed")
+        && sc
+            .seq
+            .windows(2)
+            .all(|w| w[0].h == w[1].h && w[0].ae == w[1].ae && w[0].ai == w[1].ai)
+    {
+        ws.set_matrices_fixed(!sc.seq.is_empty());
+    }
     let (mut times, mut iters) = (Vec::new(), Vec::new());
     let (mut ok, mut max_dx) = (0, 0.0_f64);
     let block_stats = warm && std::env::var("BLOCK_STATS").is_ok();
-    let mut agg = [0.0f64; 9];
+    let mut agg = [0.0f64; 11];
     let started = Instant::now();
     for (i, xr) in refs.iter().enumerate().take(sc.len()) {
         // A backend far off the pace would hold the whole run: stop it once
@@ -734,8 +750,10 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
             agg[1] += st.block_iterations as f64;
             agg[2] += st.block_changes as f64;
             agg[3] += f64::from(u8::from(st.block_fallback));
-            agg[4] += st.scans as f64;
+            agg[4] += (st.scans + st.gram_scans) as f64;
             agg[5] += ws.daqp_rs_active().unwrap_or(0) as f64;
+            agg[9] += st.gram_scans as f64;
+            agg[10] += st.gram_misses as f64;
             if let Some(d) = &s.diagnostics {
                 agg[6] += d.conversion_ns as f64 * 1e-3;
                 agg[7] += (d.update_ns + d.setup_ns) as f64 * 1e-3;
@@ -750,7 +768,7 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
     if block_stats && !times.is_empty() {
         let k = times.len() as f64;
         eprintln!(
-            "  [{} {}] per solve: plain iters {:.1}, block iters {:.1}, block changes {:.1}, fallback {:.0}%, scans {:.1}, active {:.1}; mean µs: convert {:.1}, update {:.1}, solve {:.1}",
+            "  [{} {}] per solve: plain iters {:.1}, block iters {:.1}, block changes {:.1}, fallback {:.0}%, scans {:.1} (cached {:.1}, new columns {:.1}), active {:.1}; mean µs: convert {:.1}, update {:.1}, solve {:.1}",
             sc.name,
             solver.0,
             agg[0] / k,
@@ -758,6 +776,8 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
             agg[2] / k,
             100.0 * agg[3] / k,
             agg[4] / k,
+            agg[9] / k,
+            agg[10] / k,
             agg[5] / k,
             agg[6] / k,
             agg[7] / k,
