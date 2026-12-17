@@ -31,13 +31,17 @@
 //!   the rollout of the controls (constraint violation and objective gap
 //!   to the reference, both 1e-6), not by `qp_check`.
 //!
+//! `daqp_rs` is the crate's Rust port of DAQP's dense core and
+//! `daqp_rs_block` the same with block exchanges; with `BLOCK_STATS=1` their
+//! iteration counters and time split are printed for the warm runs.
+//!
 //! Per scenario × backend × mode (cold = no workspace, warm = one
 //! persistent [`QpWorkspace`] across the sequence; each stops after
 //! `BENCH_BUDGET_S` seconds, default 10, so `ok` is out of the solves
 //! actually run) it reports the success
 //! rate (status `Optimal` **and** the independent `qp_check` residuals
 //! within 1e-5), wall-clock time per solve (median / p99 / max, the whole
-//! `solve_qp` call including data conversion), median iterations, and the
+//! `solve_qp` call including data conversion, but not the acceptance check), median iterations, and the
 //! largest deviation of `x` from the reference backend (qpOASES when built,
 //! else Clarabel, else ActiveSet; for the OCPs PIQP sparse, else HPIPM). Native libraries are built with generic
 //! (not hardware-tuned) settings; see `native/README.md`.
@@ -596,6 +600,8 @@ fn available() -> Vec<(&'static str, QpSolver)> {
         ("activeset", QpSolver::ActiveSet),
         ("ipm", QpSolver::Ipm),
         ("admm", QpSolver::Admm),
+        ("daqp_rs", QpSolver::DaqpRs),
+        ("daqp_rs_block", QpSolver::DaqpRsBlock),
     ];
     if cfg!(feature = "clarabel") {
         v.push(("clarabel", QpSolver::Clarabel));
@@ -674,6 +680,8 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
     let mut ws = QpWorkspace::new();
     let (mut times, mut iters) = (Vec::new(), Vec::new());
     let (mut ok, mut max_dx) = (0, 0.0_f64);
+    let block_stats = warm && std::env::var("BLOCK_STATS").is_ok();
+    let mut agg = [0.0f64; 9];
     let started = Instant::now();
     for (i, xr) in refs.iter().enumerate().take(sc.len()) {
         // A backend far off the pace would hold the whole run: stop it once
@@ -682,9 +690,12 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
             break;
         }
         let ws_opt = if warm { Some(&mut ws) } else { None };
+        // Only the solve is timed: the independent acceptance check is not.
+        let dt;
         let t0 = Instant::now();
         let (s, accepted, x) = if let Some(qp) = sc.seq.get(i) {
             let s = qp.solve(&cfg, ws_opt);
+            dt = t0.elapsed();
             let acc = qp.accepted(&s);
             let x = s.x.clone();
             (s, acc, x)
@@ -702,6 +713,7 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
             };
             let s = qp.solve(&cfg, ws_opt);
             let u = q.controls(&s.x);
+            dt = t0.elapsed();
             let acc = ocp_accepted(&sc.ocp[i], s.status, &u, xr);
             (s, acc, u)
         } else {
@@ -710,16 +722,47 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
                 Some(w) => ocp::solve_ocp_warm(p, &cfg, w),
                 None => ocp::solve_ocp(p, &cfg),
             };
+            dt = t0.elapsed();
             let acc = ocp_accepted(p, s.status, &s.x, xr);
             let x = s.x.clone();
             (s, acc, x)
         };
-        times.push(t0.elapsed().as_secs_f64() * 1e6);
+        times.push(dt.as_secs_f64() * 1e6);
         iters.push(s.iterations);
+        if let (true, Some(st)) = (block_stats, ws.daqp_rs_stats()) {
+            agg[0] += st.iterations as f64;
+            agg[1] += st.block_iterations as f64;
+            agg[2] += st.block_changes as f64;
+            agg[3] += f64::from(u8::from(st.block_fallback));
+            agg[4] += st.scans as f64;
+            agg[5] += ws.daqp_rs_active().unwrap_or(0) as f64;
+            if let Some(d) = &s.diagnostics {
+                agg[6] += d.conversion_ns as f64 * 1e-3;
+                agg[7] += (d.update_ns + d.setup_ns) as f64 * 1e-3;
+                agg[8] += d.solve_ns as f64 * 1e-3;
+            }
+        }
         if accepted {
             ok += 1;
             max_dx = max_dx.max((&x - xr).amax());
         }
+    }
+    if block_stats && !times.is_empty() {
+        let k = times.len() as f64;
+        eprintln!(
+            "  [{} {}] per solve: plain iters {:.1}, block iters {:.1}, block changes {:.1}, fallback {:.0}%, scans {:.1}, active {:.1}; mean µs: convert {:.1}, update {:.1}, solve {:.1}",
+            sc.name,
+            solver.0,
+            agg[0] / k,
+            agg[1] / k,
+            agg[2] / k,
+            100.0 * agg[3] / k,
+            agg[4] / k,
+            agg[5] / k,
+            agg[6] / k,
+            agg[7] / k,
+            agg[8] / k
+        );
     }
     times.sort_by(f64::total_cmp);
     iters.sort();

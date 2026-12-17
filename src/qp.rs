@@ -120,6 +120,14 @@ pub enum QpSolver {
     /// (feature `piqp`): for QPs whose variables are ordered stage by
     /// stage, e.g. an uncondensed OCP from [`crate::ocp::to_qp`].
     PiqpMultistage,
+    /// Rust port of DAQP's dense core ([`crate::daqp_rs`]); no native
+    /// dependency. With a [`QpWorkspace`] it hot starts like
+    /// [`Daqp`](QpSolver::Daqp).
+    DaqpRs,
+    /// [`DaqpRs`](QpSolver::DaqpRs) with block exchanges: several
+    /// constraints enter / leave the working set per iteration, with the
+    /// plain iterations as the fallback.
+    DaqpRsBlock,
 }
 
 // ─── Public types ───────────────────────────────────────────────────────────
@@ -250,6 +258,7 @@ pub struct QpWorkspace {
     ipm_s: Option<DVector<f64>>,
     ipm_z: Option<DVector<f64>>,
     ipm_y: Option<DVector<f64>>,
+    daqp_rs: Option<Box<DaqpRsState>>,
     #[cfg(any(
         feature = "proxqp",
         feature = "eiquadprog",
@@ -350,6 +359,7 @@ impl QpWorkspace {
         self.ipm_s = None;
         self.ipm_z = None;
         self.ipm_y = None;
+        self.daqp_rs = None;
         #[cfg(any(
             feature = "proxqp",
             feature = "eiquadprog",
@@ -505,6 +515,16 @@ fn solve_qp_impl(
         | QpSolver::Piqp
         | QpSolver::PiqpSparse
         | QpSolver::PiqpMultistage => solve_qp_native(
+            h_eff,
+            c_eff,
+            a_eq,
+            b_eq,
+            a_iq,
+            b_iq,
+            config,
+            workspace.as_deref_mut(),
+        ),
+        QpSolver::DaqpRs | QpSolver::DaqpRsBlock => solve_qp_daqp_rs(
             h_eff,
             c_eff,
             a_eq,
@@ -1478,6 +1498,229 @@ fn make_sol(
         status,
         iterations: iters,
         diagnostics: None,
+    }
+}
+
+// ─── DAQP port backend ──────────────────────────────────────────────────────
+
+/// [`crate::daqp_rs`] solver and the data of its latest problem, kept in a
+/// [`QpWorkspace`] for hot starts.
+#[derive(Clone, Debug, Default)]
+struct DaqpRsState {
+    solver: crate::daqp_rs::Daqp,
+    h: Vec<f64>,
+    a: Vec<f64>,
+    ae_cm: Vec<f64>,
+    ai_cm: Vec<f64>,
+    f: Vec<f64>,
+    bu: Vec<f64>,
+    bl: Vec<f64>,
+    lam: Vec<f64>,
+}
+
+/// Block-exchange statistics of the latest [`QpSolver::DaqpRsBlock`] solve
+/// through this workspace: (block iterations, constraints changed by them,
+/// whether the plain iterations had to take over, constraint scans).
+impl QpWorkspace {
+    pub fn daqp_rs_stats(&self) -> Option<crate::daqp_rs::Stats> {
+        self.daqp_rs.as_ref().map(|s| s.solver.stats())
+    }
+    /// Size of the working set after the latest solve of the DAQP port.
+    pub fn daqp_rs_active(&self) -> Option<usize> {
+        self.daqp_rs.as_ref().map(|s| s.solver.working_set().len())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_qp_daqp_rs(
+    h: &DMatrix<f64>,
+    c: &DVector<f64>,
+    ae: Option<&DMatrix<f64>>,
+    be: Option<&DVector<f64>>,
+    ai: Option<&DMatrix<f64>>,
+    bi: Option<&DVector<f64>>,
+    config: &QpConfig,
+    workspace: Option<&mut QpWorkspace>,
+) -> QpSolution {
+    use crate::daqp_rs::Exit;
+    use std::time::Instant;
+    let n = h.nrows();
+    let me = ae.map_or(0, |a| a.nrows());
+    let mi = ai.map_or(0, |a| a.nrows());
+    assert_eq!(
+        me,
+        be.map_or(0, |b| b.len()),
+        "ae/be: row counts must match"
+    );
+    assert_eq!(
+        mi,
+        bi.map_or(0, |b| b.len()),
+        "ai/bi: row counts must match"
+    );
+    let m = me + mi;
+    // Same contract as the native backends: invalid input and the empty
+    // problem never reach the solver (or leave state behind).
+    let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+    let invalid = !(config.feasibility_tol.is_finite() && config.feasibility_tol > 0.)
+        || config.max_iters == 0
+        || !finite(c.as_slice())
+        || !be.is_none_or(|b| finite(b.as_slice()))
+        || !bi.is_none_or(|b| finite(b.as_slice()));
+    if invalid || n == 0 {
+        let feasible = !invalid
+            && be.is_none_or(|b| b.iter().all(|b| b.abs() <= config.feasibility_tol))
+            && bi.is_none_or(|b| b.iter().all(|b| *b >= -config.feasibility_tol));
+        if let Some(ws) = workspace {
+            ws.clear();
+        }
+        let status = if invalid {
+            QpStatus::NumericalFailure
+        } else if feasible {
+            QpStatus::Optimal
+        } else {
+            QpStatus::Infeasible
+        };
+        let mut sol = fail(n, me, mi, status);
+        sol.diagnostics = Some(QpDiagnostics {
+            raw_status: if invalid {
+                "InvalidInput"
+            } else {
+                "EmptyProblem"
+            }
+            .into(),
+            ..Default::default()
+        });
+        return sol;
+    }
+    let t0 = Instant::now();
+    let mut local;
+    let (st, persistent): (&mut DaqpRsState, bool) = match workspace {
+        Some(ws) => (ws.daqp_rs.get_or_insert_with(Default::default), true),
+        None => {
+            local = DaqpRsState::default();
+            (&mut local, false)
+        }
+    };
+    st.solver.settings.primal_tol = config.feasibility_tol;
+    st.solver.settings.iter_limit = config.max_iters;
+    st.solver.settings.block_patience = if config.solver == QpSolver::DaqpRsBlock {
+        2
+    } else {
+        0
+    };
+    let reused = st.solver.is_ready()
+        && st.solver.n() == n
+        && st.solver.m() == m
+        && st.ae_cm.len() == me * n
+        && st.ai_cm.len() == mi * n;
+    if !reused {
+        st.a.clear();
+        st.a.resize(m * n, 0.0);
+        st.bu.resize(m, 0.0);
+        st.bl.clear();
+        st.bl.resize(m, -1e30);
+        st.lam.resize(m, 0.0);
+        st.f.resize(n, 0.0);
+    }
+    // The matrices are compared in nalgebra's (column-major) layout; only a
+    // changed one is copied into the row-major A = [Ae; Ai].
+    let mut a_changed = !reused;
+    for (src, cm, row0) in [(ae, &mut st.ae_cm, 0), (ai, &mut st.ai_cm, me)] {
+        let Some(src) = src else { continue };
+        assert_eq!(
+            src.ncols(),
+            n,
+            "constraint matrix: column count must match n"
+        );
+        if !reused || cm.as_slice() != src.as_slice() {
+            a_changed = true;
+            cm.clear();
+            cm.extend_from_slice(src.as_slice());
+            let rows = src.nrows();
+            for j in 0..n {
+                let col = &cm[j * rows..(j + 1) * rows];
+                for (i, v) in col.iter().enumerate() {
+                    st.a[(row0 + i) * n + j] = *v;
+                }
+            }
+        }
+    }
+    if let Some(be) = be {
+        st.bu[..me].copy_from_slice(be.as_slice());
+        st.bl[..me].copy_from_slice(be.as_slice());
+    }
+    if let Some(bi) = bi {
+        st.bu[me..].copy_from_slice(bi.as_slice());
+    }
+    let h_changed = !reused || st.h.as_slice() != h.as_slice();
+    if h_changed {
+        st.h.clear();
+        st.h.extend_from_slice(h.as_slice());
+    }
+    st.f.copy_from_slice(c.as_slice());
+    let conversion_ns = t0.elapsed().as_nanos() as u64;
+    let t1 = Instant::now();
+    let res = if (h_changed && !finite(&st.h)) || (a_changed && !finite(&st.a)) {
+        Err(Exit::NonConvex)
+    } else if !reused {
+        st.solver.setup(n, m, &st.h, &st.f, &st.a, &st.bu, &st.bl)
+    } else if h_changed || a_changed {
+        st.solver
+            .update_matrices(&st.h, &st.a)
+            .and_then(|_| st.solver.update_vectors(&st.f, &st.bu, &st.bl))
+    } else {
+        st.solver.update_vectors(&st.f, &st.bu, &st.bl)
+    };
+    let update_ns = t1.elapsed().as_nanos() as u64;
+    let t2 = Instant::now();
+    let exit = match res {
+        Ok(()) => st.solver.solve(),
+        Err(e) => e,
+    };
+    let solve_ns = t2.elapsed().as_nanos() as u64;
+    let stats = st.solver.stats();
+    let status = match exit {
+        Exit::Optimal => QpStatus::Optimal,
+        Exit::IterLimit => QpStatus::MaxIterations,
+        Exit::Infeasible => QpStatus::Infeasible,
+        _ => QpStatus::NumericalFailure,
+    };
+    let mut x = DVector::zeros(n);
+    let mut y = DVector::zeros(me);
+    let mut z = DVector::zeros(mi);
+    if exit.is_solved() {
+        x.copy_from_slice(st.solver.x());
+        st.solver.multipliers(&mut st.lam);
+        y.copy_from_slice(&st.lam[..me]);
+        z.copy_from_slice(&st.lam[me..]);
+    }
+    if persistent && status != QpStatus::Optimal {
+        *st = DaqpRsState::default();
+    }
+    let objective = 0.5 * x.dot(&(h * &x)) + c.dot(&x);
+    QpSolution {
+        x,
+        objective,
+        lambda_eq: y,
+        lambda_iq: z,
+        status,
+        iterations: stats.iterations + stats.block_iterations,
+        diagnostics: Some(QpDiagnostics {
+            raw_status: format!(
+                "{:?}:{:?}:block_iters={}:block_changes={}:fallback={}:scans={}",
+                config.solver,
+                exit,
+                stats.block_iterations,
+                stats.block_changes,
+                stats.block_fallback,
+                stats.scans
+            ),
+            conversion_ns,
+            setup_ns: if reused { 0 } else { update_ns },
+            update_ns: if reused { update_ns } else { 0 },
+            solve_ns,
+            warm_start_used: reused,
+        }),
     }
 }
 

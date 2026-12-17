@@ -61,6 +61,7 @@
 //! study in the articara repo (`ref/opensot.md`).
 
 pub mod affine;
+pub mod daqp_rs;
 pub mod dims;
 pub mod dynamics;
 pub mod ho_qp;
