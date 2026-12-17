@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Takara Kasai <takara.kasai@gmail.com>"]
-description = "Whole-body control for robots: a hierarchical QP (HoQP) core with an OpenSoT-style task / constraint / affine-variable vocabulary. Model-agnostic — consumers compute the rigid-body matrices (M, h, J, J̇v) with any dynamics engine (e.g. misarta) and hand them in. Depends only on nalgebra (+ optional Clarabel), so arm / legged / humanoid hosts can share one WBC without pulling in a mesh / RBD stack."
+description = "Whole-body control for robots: a hierarchical QP (HoQP) core with an OpenSoT-style task / constraint / affine-variable vocabulary. Model-agnostic — consumers compute the rigid-body matrices (M, h, J, J̇v) with any dynamics engine (e.g. misarta) and hand them in. Depends only on nalgebra and the dependency-free misa-qp (+ optional Clarabel), so arm / legged / humanoid hosts can share one WBC without pulling in a mesh / RBD stack."
 
 [dependencies]
 nalgebra = "0.34.2"
+# Dense DAQP port, its workspace and the Riccati OCP solver (QpSolver::DaqpRs*).
+misa-qp = { git = "https://github.com/takarakasai/misa-qp.git" }
 clarabel = { version = "0.11.1", features = ["default"], optional = true }
 
 [dev-dependencies]
