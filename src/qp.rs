@@ -260,6 +260,7 @@ pub struct QpWorkspace {
     ipm_y: Option<DVector<f64>>,
     daqp_rs: Option<Box<DaqpRsState>>,
     matrices_fixed: bool,
+    stage_shift: Option<StageShift>,
     #[cfg(any(
         feature = "proxqp",
         feature = "eiquadprog",
@@ -362,6 +363,7 @@ impl QpWorkspace {
         self.ipm_y = None;
         self.daqp_rs = None;
         self.matrices_fixed = false;
+        self.stage_shift = None;
         #[cfg(any(
             feature = "proxqp",
             feature = "eiquadprog",
@@ -1505,6 +1507,50 @@ fn make_sol(
 
 // ─── DAQP port backend ──────────────────────────────────────────────────────
 
+/// Stage structure of the inequality rows of a receding-horizon QP (e.g. a
+/// condensed MPC), for the shifted warm start
+/// ([`QpWorkspace::set_stage_shift`]).
+///
+/// Inequality row `first_row + b·stages·rows_per_stage + k·rows_per_stage + j`
+/// (block `b < blocks`, stage `k < stages`, row `j < rows_per_stage`; rows
+/// are counted in `a_iq`) is the `j`-th constraint of stage `k` in block
+/// `b`. Blocks are e.g. the axes of a decoupled problem. Rows outside the
+/// staged range are left alone by the shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageShift {
+    pub first_row: usize,
+    pub blocks: usize,
+    pub stages: usize,
+    pub rows_per_stage: usize,
+}
+
+impl StageShift {
+    /// Number of inequality rows the layout covers.
+    pub fn rows(&self) -> usize {
+        self.blocks * self.stages * self.rows_per_stage
+    }
+
+    /// Where the active inequality row `row` goes when the horizon moves
+    /// one step: stage `k` → `k − 1`; stage 0 leaves (`None` for the first
+    /// value); the last stage is also kept in place (second value).
+    fn map(&self, row: usize) -> (Option<usize>, Option<usize>) {
+        if row < self.first_row || row >= self.first_row + self.rows() || self.stages == 0 {
+            return (Some(row), None);
+        }
+        let r = row - self.first_row;
+        let per_block = self.stages * self.rows_per_stage;
+        let (b, k, j) = (
+            r / per_block,
+            (r % per_block) / self.rows_per_stage,
+            r % self.rows_per_stage,
+        );
+        let moved =
+            (k > 0).then(|| self.first_row + b * per_block + (k - 1) * self.rows_per_stage + j);
+        let kept = (k + 1 == self.stages).then_some(row);
+        (moved, kept)
+    }
+}
+
 /// [`crate::daqp_rs`] solver and the data of its latest problem, kept in a
 /// [`QpWorkspace`] for hot starts.
 #[derive(Clone, Debug, Default)]
@@ -1518,6 +1564,8 @@ struct DaqpRsState {
     bu: Vec<f64>,
     bl: Vec<f64>,
     lam: Vec<f64>,
+    shift_ids: Vec<usize>,
+    shift_lower: Vec<bool>,
 }
 
 /// Block-exchange statistics of the latest [`QpSolver::DaqpRsBlock`] solve
@@ -1540,6 +1588,16 @@ impl QpWorkspace {
     /// problem with the new vectors.
     pub fn set_matrices_fixed(&mut self, fixed: bool) {
         self.matrices_fixed = fixed;
+    }
+    /// Declare the stage structure of the inequality rows of a receding-
+    /// horizon QP solved with this workspace (`None` to stop). Before each
+    /// hot-started solve, [`QpSolver::DaqpRs`] / [`QpSolver::DaqpRsBlock`]
+    /// then move the previous working set one stage forward (stage `k` →
+    /// `k − 1`, the last stage kept), the classic MPC warm start, instead of
+    /// starting from the previous set as it is. Call once per tick of a
+    /// horizon that moved by one stage. Other backends ignore it.
+    pub fn set_stage_shift(&mut self, layout: Option<StageShift>) {
+        self.stage_shift = layout;
     }
     /// Size of the working set after the latest solve of the DAQP port.
     pub fn daqp_rs_active(&self) -> Option<usize> {
@@ -1610,6 +1668,7 @@ fn solve_qp_daqp_rs(
     }
     let t0 = Instant::now();
     let fixed = workspace.as_ref().is_some_and(|w| w.matrices_fixed);
+    let shift = workspace.as_ref().and_then(|w| w.stage_shift);
     static GRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let gram_cache =
         *GRAM.get_or_init(|| std::env::var("MISA_DAQP_RS_GRAM").map_or(true, |v| v != "0"));
@@ -1700,6 +1759,29 @@ fn solve_qp_daqp_rs(
     // Matrices promised to stay: all of M M' is worth computing once.
     if fixed && persistent && gram_cache && res.is_ok() {
         st.solver.precompute_gram();
+    }
+    // Shifted warm start: move the hot-start working set one stage forward.
+    if let (Some(layout), Ok(()), true) = (shift, &res, reused) {
+        let mut ids = std::mem::take(&mut st.shift_ids);
+        let mut lower = std::mem::take(&mut st.shift_lower);
+        ids.clear();
+        lower.clear();
+        for &id in st.solver.working_set() {
+            if id < me {
+                continue; // equalities stay active anyway
+            }
+            let lo = st.solver.active_at_lower(id);
+            let (moved, kept) = layout.map(id - me);
+            for r in [moved, kept].into_iter().flatten() {
+                if r < mi {
+                    ids.push(me + r);
+                    lower.push(lo);
+                }
+            }
+        }
+        st.solver.set_working_set(&ids, &lower);
+        st.shift_ids = ids;
+        st.shift_lower = lower;
     }
     let update_ns = t1.elapsed().as_nanos() as u64;
     let t2 = Instant::now();

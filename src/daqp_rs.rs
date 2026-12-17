@@ -326,6 +326,10 @@ impl Daqp {
     pub fn working_set(&self) -> &[usize] {
         &self.ws[..self.n_active]
     }
+    /// Whether constraint `id` is (if active) at its lower bound.
+    pub fn active_at_lower(&self, id: usize) -> bool {
+        self.sense.get(id).is_some_and(|s| s & LOWER != 0)
+    }
     /// Multipliers of the latest solve (length `m`): positive at an upper
     /// bound, negative at a lower bound.
     pub fn multipliers(&self, out: &mut [f64]) {
