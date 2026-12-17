@@ -127,6 +127,44 @@ fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Whether two slices hold the same bit patterns (as a comparison of the
+/// values, except that `0.0` and `-0.0` differ and equal NaNs are the
+/// same). Much faster than `==` on long slices, which cannot be vectorised.
+pub fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        let mut acc = 0u64;
+        for i in 0..8 {
+            acc |= x[i].to_bits() ^ y[i].to_bits();
+        }
+        if acc != 0 {
+            return false;
+        }
+    }
+    ra.iter().zip(rb).all(|(p, q)| p.to_bits() == q.to_bits())
+}
+
+/// Whether every entry is finite (eight entries per branch).
+pub fn all_finite(a: &[f64]) -> bool {
+    const EXP: u64 = 0x7ff0_0000_0000_0000;
+    let chunks = a.chunks_exact(8);
+    let rest = chunks.remainder();
+    for x in chunks {
+        let mut bad = false;
+        for v in x {
+            bad |= v.to_bits() & EXP == EXP;
+        }
+        if bad {
+            return false;
+        }
+    }
+    rest.iter().all(|v| v.is_finite())
+}
+
 /// Solver settings (DAQP's defaults).
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -287,6 +325,16 @@ pub struct Daqp {
     solves_since_matrices: usize,
     // Proximal method (singular H): shift, copies of H and f, previous x
     prox_eps: f64,
+    // Reuse of the rows of M across update_matrices: previous inverse
+    // factor, columns of the nonzeros of each row of A (bit sets, `mw`
+    // words per row) and whether the previous M is valid.
+    rinv_prev: Vec<f64>,
+    a_nz: Vec<u64>,
+    r_dirty: Vec<u64>,
+    m_valid: bool,
+    row_dirty: Vec<bool>,
+    /// Last nonzero column of each row of R (then of its inverse)
+    rext: Vec<usize>,
     last_iterations: usize,
     hh: Vec<f64>,
     hmax: f64,
@@ -471,6 +519,9 @@ impl Daqp {
         self.bu.resize(m, 0.0);
         self.bl.resize(m, 0.0);
         self.rinv.resize(arsum(n), 0.0);
+        self.m_valid = false;
+        self.rext.clear();
+        self.rext.resize(n, 0);
         self.mm.resize(m * n, 0.0);
         self.scaling.resize(m, 1.0);
         self.v.resize(n, 0.0);
@@ -516,13 +567,35 @@ impl Daqp {
             self.gram_slot.fill(NONE);
             self.gram_owner.clear();
         }
-        self.a.copy_from_slice(&a[..m * n]);
+        // Rows of A that changed (all of them after a setup), and the columns
+        // of their nonzeros
+        let mw = n.div_ceil(64).max(1);
+        let reuse = std::mem::replace(&mut self.m_valid, false);
+        self.a_nz.resize(m * mw, 0);
+        self.row_dirty.clear();
+        self.row_dirty.resize(m, true);
+        for row in 0..m {
+            let (new, old) = (
+                &a[row * n..(row + 1) * n],
+                &mut self.a[row * n..(row + 1) * n],
+            );
+            if reuse && same_bits(new, old) {
+                self.row_dirty[row] = false;
+                continue;
+            }
+            old.copy_from_slice(new);
+            let nz = &mut self.a_nz[row * mw..(row + 1) * mw];
+            nz.fill(0);
+            for (k, &v) in new.iter().enumerate() {
+                nz[k / 64] |= u64::from(v != 0.0) << (k % 64);
+            }
+        }
         // R (upper Cholesky factor of H), in place in the packed rinv. A
         // singular H is shifted by eps I (and solved by proximal iterations).
         let off = |i: usize| (2 * n - i - 1) * i / 2; // rinv[off(i) + j] = R[i][j], j >= i
         let zero_tol = self.settings.zero_tol;
         let hmax = (0..n).map(|i| h[i * n + i].abs()).fold(0.0, f64::max);
-        if !h[..n * n].iter().all(|v| v.is_finite()) {
+        if !all_finite(&h[..n * n]) {
             return Err(Exit::NonConvex);
         }
         let mut eps = 0.0;
@@ -552,13 +625,23 @@ impl Daqp {
                 for x in tail[1..n - i].iter_mut() {
                     *x *= inv;
                 }
-                // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i
+                // Trailing update: R[k][k..n] -= R[i][k] * R[i][k..n], k > i,
+                // over the nonzero extent of row i only (a block diagonal or
+                // banded H keeps its structure).
                 let (ri, rest) = tail.split_at_mut(n - i);
+                let ext = ri.iter().rposition(|&x| x != 0.0).unwrap_or(0) + i;
+                self.rext[i] = ext;
                 let mut start = 0;
-                for k in i + 1..n {
+                for k in i + 1..=ext {
                     let rik = ri[k - i];
                     let len = n - k;
-                    axmy(&mut rest[start..start + len], rik, &ri[k - i..]);
+                    if rik != 0.0 {
+                        axmy(
+                            &mut rest[start..start + ext + 1 - k],
+                            rik,
+                            &ri[k - i..=ext - i],
+                        );
+                    }
                     start += len;
                 }
             }
@@ -596,21 +679,31 @@ impl Daqp {
             let ri = &mut cur[off(i) + i..]; // R[i][i..n]
             let inv = 1.0 / ri[0];
             let sc = &mut self.scratch[..n];
-            sc[i..n].fill(0.0);
-            // sc[j] = sum_k R[i][k] Rinv[k][j]
-            let mut start = 0;
-            for k in i + 1..n {
-                let rik = ri[k - i];
-                let len = n - k;
-                if rik != 0.0 {
-                    axmy(&mut sc[k..n], -rik, &below[start..start + len]);
+            // sc[j] = sum_k R[i][k] Rinv[k][j], over the nonzeros of row i of
+            // R; rext[k] is the last nonzero of row k of the inverse, k > i.
+            let ext_r = self.rext[i];
+            let mut ext = i;
+            for k in i + 1..=ext_r {
+                if ri[k - i] != 0.0 {
+                    ext = ext.max(self.rext[k]);
                 }
-                start += len;
+            }
+            sc[i..=ext].fill(0.0);
+            let mut start = 0;
+            for k in i + 1..=ext_r {
+                let rik = ri[k - i];
+                if rik != 0.0 {
+                    let e = self.rext[k];
+                    axmy(&mut sc[k..=e], -rik, &below[start..start + e + 1 - k]);
+                }
+                start += n - k;
             }
             ri[0] = inv;
-            for j in i + 1..n {
+            for j in i + 1..=ext {
                 ri[j - i] = -sc[j] * inv;
             }
+            ri[ext + 1 - i..n - i].fill(0.0);
+            self.rext[i] = ext;
         }
         // Conditioning estimate: cond(H) >= max (H^-1)_ii * max H_ii
         let (mut hinv_max, mut hmax) = (0.0f64, 0.0f64);
@@ -621,15 +714,41 @@ impl Daqp {
         }
         self.ill_conditioned = hinv_max * hmax > REFINE_COND;
 
-        // M = A Rinv, normalised
+        // Rows of the inverse factor that changed
+        self.r_dirty.clear();
+        self.r_dirty.resize(mw, 0);
+        if reuse && self.rinv_prev.len() == r.len() {
+            for k in 0..n {
+                let rng = off(k) + k..off(k) + n;
+                if !same_bits(&r[rng.clone()], &self.rinv_prev[rng]) {
+                    self.r_dirty[k / 64] |= 1 << (k % 64);
+                }
+            }
+        } else {
+            self.r_dirty.fill(u64::MAX);
+        }
+        self.rinv_prev.clear();
+        self.rinv_prev.extend_from_slice(r);
+
+        // M = A Rinv, normalised; a row is kept if neither its row of A nor
+        // a row of the inverse factor that it uses has changed.
         for row in 0..m {
+            if !self.row_dirty[row]
+                && self.a_nz[row * mw..(row + 1) * mw]
+                    .iter()
+                    .zip(&self.r_dirty)
+                    .all(|(a, d)| a & d == 0)
+            {
+                continue;
+            }
             let ar = &self.a[row * n..(row + 1) * n];
             let mr = &mut self.mm[row * n..(row + 1) * n];
             mr.fill(0.0);
             for k in 0..n {
                 let ak = ar[k];
                 if ak != 0.0 {
-                    axmy(&mut mr[k..], -ak, &r[off(k) + k..off(k) + n]);
+                    let e = self.rext[k];
+                    axmy(&mut mr[k..=e], -ak, &r[off(k) + k..=off(k) + e]);
                 }
             }
             let nrm2 = dot(mr, mr);
@@ -648,6 +767,7 @@ impl Daqp {
                 self.sense[row] = base;
             }
         }
+        self.m_valid = true;
         self.reset_workspace();
         self.pending_activate = true;
         Ok(())

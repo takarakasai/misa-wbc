@@ -672,3 +672,111 @@ fn stage_shift_keeps_solutions_and_saves_iterations() {
         eprintln!("{solver:?}: iterations plain {it_plain}, shifted {it_shift}");
     }
 }
+
+/// A WBC-like sequence: the dense leading block of `H` and the equality
+/// rows change every tick, the inequality rows (on the variables with a
+/// diagonal Hessian) do not. The solver that is updated must agree with a
+/// fresh one, whichever rows of its transformed constraints it kept.
+#[test]
+fn partial_matrix_updates_match_a_fresh_setup() {
+    let (nd, n, me, mi) = (6, 14, 4, 16);
+    let m = me + mi;
+    let mut rng = Lcg(0xFACE);
+    let g0 = DMatrix::from_fn(nd, nd, |_, _| rng.next());
+    let mut a = vec![0.0; m * n];
+    for i in 0..me {
+        for j in 0..n {
+            a[i * n + j] = rng.next();
+        }
+    }
+    for i in 0..mi {
+        let j = nd + i % (n - nd);
+        a[(me + i) * n + j] = if i < n - nd { 1.0 } else { -1.0 };
+    }
+    let (mut bu, mut bl) = (vec![0.6; m], vec![-1e30; m]);
+    for block_patience in [0, 2] {
+        let mut kept = Daqp::new(Settings {
+            block_patience,
+            ..Default::default()
+        });
+        for t in 0..40 {
+            let phase = t as f64 * 0.1;
+            // H: dense block that moves, then a fixed diagonal; every 10th
+            // tick one diagonal entry moves too.
+            let g = &g0 + DMatrix::from_fn(nd, nd, |i, j| 0.2 * (phase + (i + 2 * j) as f64).sin());
+            let hd = &g * g.transpose() + DMatrix::identity(nd, nd);
+            let mut h = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    h[i * n + j] = if i < nd && j < nd {
+                        hd[(i, j)]
+                    } else if i == j {
+                        1.0 + 0.1 * i as f64
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            if t % 10 == 9 {
+                h[(n - 1) * n + n - 1] += 0.5;
+            }
+            for i in 0..me {
+                for j in 0..nd {
+                    a[i * n + j] += 0.05 * rng.next();
+                }
+                bu[i] = 0.2 * (phase + i as f64).sin();
+                bl[i] = bu[i];
+            }
+            let f: Vec<f64> = (0..n)
+                .map(|i| 3.0 * (phase * 1.3 + i as f64).cos())
+                .collect();
+            if t == 0 {
+                kept.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+            } else {
+                kept.update_matrices(&h, &a).unwrap();
+                kept.update_vectors(&f, &bu, &bl).unwrap();
+            }
+            assert_eq!(kept.solve(), Exit::Optimal, "tick {t}");
+            let mut fresh = Daqp::new(Settings {
+                block_patience,
+                ..Default::default()
+            });
+            fresh.setup(n, m, &h, &f, &a, &bu, &bl).unwrap();
+            assert_eq!(fresh.solve(), Exit::Optimal, "tick {t}");
+            for (p, q) in kept.x().iter().zip(fresh.x()) {
+                assert!(
+                    (p - q).abs() < 1e-9,
+                    "block {block_patience} tick {t}: {p} vs {q}"
+                );
+            }
+            let (mut lk, mut lf) = (vec![0.0; m], vec![0.0; m]);
+            kept.multipliers(&mut lk);
+            fresh.multipliers(&mut lf);
+            for (p, q) in lk.iter().zip(&lf) {
+                assert!(
+                    (p - q).abs() < 1e-7,
+                    "block {block_patience} tick {t}: multiplier {p} vs {q}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bit_comparison_and_finiteness_helpers() {
+    use misa_wbc::daqp_rs::{all_finite, same_bits};
+    let a: Vec<f64> = (0..37).map(|i| i as f64 * 0.5).collect();
+    let mut b = a.clone();
+    assert!(same_bits(&a, &b) && all_finite(&a));
+    assert!(!same_bits(&a, &b[..36]));
+    for k in [0, 15, 16, 36] {
+        b[k] += 1e-12;
+        assert!(!same_bits(&a, &b), "difference at {k}");
+        b[k] = a[k];
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        b[20] = bad;
+        assert!(!all_finite(&b));
+    }
+    assert!(same_bits(&[], &[]) && all_finite(&[]));
+}
