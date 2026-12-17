@@ -6,7 +6,9 @@
 use misa_wbc::daqp_ocp::{DaqpOcp, ShiftMode, Stage};
 use misa_wbc::daqp_rs::Exit;
 use misa_wbc::ocp::{self, OcpProblem, OcpStage};
-use misa_wbc::qp::{QpConfig, QpSolver, QpStatus, QpWorkspace};
+#[cfg(feature = "clarabel")]
+use misa_wbc::qp::QpWorkspace;
+use misa_wbc::qp::{QpConfig, QpSolver, QpStatus};
 use nalgebra::{DMatrix, DVector};
 
 struct Lcg(u64);
