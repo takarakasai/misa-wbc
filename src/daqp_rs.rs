@@ -276,6 +276,8 @@ pub struct Daqp {
     stats: Stats,
     block_rm: Vec<usize>,
     block_cand: Vec<(f64, usize, bool)>,
+    // Target marks for set_working_set (0 none, 1 upper, 2 lower)
+    ws_mark: Vec<u8>,
     // Cached columns of M M' (slot -> column of length m)
     gram: Vec<f64>,
     gram_slot: Vec<usize>,
@@ -324,6 +326,10 @@ impl Daqp {
     pub fn working_set(&self) -> &[usize] {
         &self.ws[..self.n_active]
     }
+    /// Whether constraint `id` is (if active) at its lower bound.
+    pub fn active_at_lower(&self, id: usize) -> bool {
+        self.sense.get(id).is_some_and(|s| s & LOWER != 0)
+    }
     /// Multipliers of the latest solve (length `m`): positive at an upper
     /// bound, negative at a lower bound.
     pub fn multipliers(&self, out: &mut [f64]) {
@@ -350,6 +356,99 @@ impl Daqp {
         }
         self.reset_workspace();
         self.pending_activate = true;
+    }
+
+    /// Start the next solve from a given working set, e.g. one predicted
+    /// for the new data (call after [`update_vectors`]). `ids` are
+    /// constraint indices, `lower[k]` whether `ids[k]` is active at its
+    /// lower bound. Equalities stay active whatever is passed. Only the
+    /// difference to the current working set is applied: constraints not in
+    /// `ids` leave, the missing ones enter (with the LDLᵀ factors updated
+    /// for each), so a target close to the hot-start set costs little.
+    /// Constraints that would make the working set singular, or exceed `n`
+    /// active, are skipped. Returns the number of removals and additions.
+    ///
+    /// [`update_vectors`]: Daqp::update_vectors
+    pub fn set_working_set(&mut self, ids: &[usize], lower: &[bool]) -> usize {
+        if !self.ready {
+            return 0;
+        }
+        let (n, m) = (self.n, self.m);
+        for (k, &id) in ids.iter().enumerate() {
+            if id < m {
+                self.ws_mark[id] = if lower.get(k).copied().unwrap_or(false) {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+        let mut changes = 0;
+        // Remove from the back: dropping the last rows of L is free. A
+        // pivot swap can move an unchecked constraint behind the cursor, so
+        // repeat until a pass removes nothing.
+        loop {
+            let before = changes;
+            let mut i = self.n_active;
+            while i > 0 {
+                i -= 1;
+                let id = self.ws[i];
+                let s = self.sense[id];
+                if s & IMMUTABLE != 0 {
+                    continue;
+                }
+                let want = self.ws_mark[id];
+                let is_lower = s & LOWER != 0;
+                if want == 0 || (want == 2) != is_lower {
+                    self.remove_constraint(i);
+                    changes += 1;
+                    if self.sing_ind != NONE {
+                        // Numerically singular after the removal: rebuild.
+                        self.sing_ind = NONE;
+                        for j in 0..m {
+                            if self.sense[j] & IMMUTABLE == 0 {
+                                self.sense[j] &= !ACTIVE;
+                            }
+                        }
+                        self.reset_workspace();
+                        let _ = self.activate_constraints();
+                        i = self.n_active;
+                    }
+                }
+            }
+            if changes == before {
+                break;
+            }
+        }
+        for (k, &id) in ids.iter().enumerate() {
+            if id >= m {
+                continue;
+            }
+            let s = self.sense[id];
+            if s & (ACTIVE | ZERO_ROW | IMMUTABLE) != 0 || self.ws_mark[id] == 0 {
+                continue;
+            }
+            if self.n_active >= n {
+                break;
+            }
+            let lo = lower.get(k).copied().unwrap_or(false);
+            if lo {
+                self.sense[id] |= LOWER;
+            } else {
+                self.sense[id] &= !LOWER;
+            }
+            self.add_constraint(id, if lo { -1.0 } else { 1.0 });
+            changes += 1;
+            if self.sing_ind != NONE {
+                self.drop_singular_last();
+            }
+        }
+        for &id in ids {
+            if id < m {
+                self.ws_mark[id] = 0;
+            }
+        }
+        changes
     }
 
     /// Set up a new problem (cold). `h` is `n x n`, `a` is `m x n`, both
@@ -391,6 +490,8 @@ impl Daqp {
         self.scratch.resize(cap.max(n), 0.0);
         self.scratch2.resize(cap.max(n), 0.0);
         self.ws.resize(cap, 0);
+        self.ws_mark.clear();
+        self.ws_mark.resize(m, 0);
         self.gram_slot.clear();
         self.gram_slot.resize(m, NONE);
         self.gram_owner.clear();

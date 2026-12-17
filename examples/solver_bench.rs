@@ -37,7 +37,10 @@
 //! `daqp_rs_fixed` / `daqp_rs_block_fixed` also promise fixed matrices to
 //! the workspace (`QpWorkspace::set_matrices_fixed`) in the scenarios where
 //! the matrices never change; `MISA_DAQP_RS_GRAM=0` turns off the port's
-//! cache of `M Mᵀ` columns.
+//! cache of `M Mᵀ` columns. `daqp_rs_fixed_shift` /
+//! `daqp_rs_block_fixed_shift` additionally declare the MPC's stage
+//! structure (`QpWorkspace::set_stage_shift`), so each warm solve starts
+//! from the previous working set moved one stage forward.
 //!
 //! Per scenario × backend × mode (cold = no workspace, warm = one
 //! persistent [`QpWorkspace`] across the sequence; each stops after
@@ -54,7 +57,7 @@ use std::time::Instant;
 
 use misa_wbc::ocp::{self, OcpProblem, OcpStage};
 use misa_wbc::qp::{
-    QpConfig, QpSolution, QpSolver, QpStatus, QpWorkspace, solve_qp, solve_qp_warm,
+    QpConfig, QpSolution, QpSolver, QpStatus, QpWorkspace, StageShift, solve_qp, solve_qp_warm,
 };
 use misa_wbc::{Dynamics, Formulation, Task, qp_check, tasks};
 use nalgebra::{DMatrix, DVector};
@@ -124,6 +127,9 @@ struct Scenario {
     /// `ocp::solve_ocp(_warm)`, judged on the controls against the reference.
     ocp: Vec<OcpProblem>,
     warm: bool,
+    /// Stage structure of the inequality rows (receding-horizon QPs), for
+    /// the `_shift` variants.
+    stages: Option<StageShift>,
 }
 
 impl Scenario {
@@ -133,6 +139,7 @@ impl Scenario {
             seq,
             ocp: Vec::new(),
             warm,
+            stages: None,
         }
     }
     fn len(&self) -> usize {
@@ -608,6 +615,8 @@ fn available() -> Vec<(&'static str, QpSolver)> {
         ("daqp_rs_block", QpSolver::DaqpRsBlock),
         ("daqp_rs_fixed", QpSolver::DaqpRs),
         ("daqp_rs_block_fixed", QpSolver::DaqpRsBlock),
+        ("daqp_rs_fixed_shift", QpSolver::DaqpRs),
+        ("daqp_rs_block_fixed_shift", QpSolver::DaqpRsBlock),
     ];
     if cfg!(feature = "clarabel") {
         v.push(("clarabel", QpSolver::Clarabel));
@@ -686,13 +695,18 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
     let mut ws = QpWorkspace::new();
     // The `_fixed` variants promise fixed matrices to the workspace, in the
     // scenarios where that is true (elsewhere they run like the plain ones).
-    if solver.0.ends_with("_fixed")
+    if solver.0.contains("_fixed")
         && sc
             .seq
             .windows(2)
             .all(|w| w[0].h == w[1].h && w[0].ae == w[1].ae && w[0].ai == w[1].ai)
     {
         ws.set_matrices_fixed(!sc.seq.is_empty());
+    }
+    // The `_shift` variants also move the working set one stage forward
+    // before each solve (QpWorkspace::set_stage_shift), in the MPC scenarios.
+    if solver.0.ends_with("_shift") {
+        ws.set_stage_shift(sc.stages);
     }
     let (mut times, mut iters) = (Vec::new(), Vec::new());
     let (mut ok, mut max_dx) = (0, 0.0_f64);
@@ -836,11 +850,15 @@ fn main() {
         ),
     ];
     for nh in [16, 32, 64] {
-        scenarios.push(Scenario::qp(
-            format!("mpc_N{nh}"),
-            mpc_sequence(nh, 60, reference),
-            true,
-        ));
+        let mut sc = Scenario::qp(format!("mpc_N{nh}"), mpc_sequence(nh, 60, reference), true);
+        // rows 4·(axis·N + k) + j: two axes of N stages, 4 rows each
+        sc.stages = Some(StageShift {
+            first_row: 0,
+            blocks: 2,
+            stages: nh,
+            rows_per_stage: 4,
+        });
+        scenarios.push(sc);
     }
     for n in [10, 40, 160] {
         scenarios.push(Scenario::qp(
@@ -856,6 +874,7 @@ fn main() {
             seq: Vec::new(),
             ocp: ocp_sequence(nh, 60, ocp_ref),
             warm: true,
+            stages: None,
         });
     }
 

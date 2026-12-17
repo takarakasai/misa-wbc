@@ -549,3 +549,126 @@ fn singular_hessian_hot_start_and_unbounded() {
         Err(Exit::NonConvex)
     );
 }
+
+#[test]
+fn set_working_set_starts_from_a_given_set() {
+    let (n, m) = (12, 40);
+    let (h, a, fs) = fixed_matrix_sequence(n, m, 40);
+    let (bu, bl) = (vec![1.0; m], vec![-1.0; m]);
+    let mut rng = Lcg(5);
+    for gram_cache in [true, false] {
+        let settings = Settings {
+            gram_cache,
+            ..Default::default()
+        };
+        let mut reference = Daqp::new(settings.clone());
+        let mut exact = Daqp::new(settings.clone());
+        let mut noisy = Daqp::new(settings.clone());
+        for s in [&mut reference, &mut exact, &mut noisy] {
+            s.setup(n, m, &h, &fs[0], &a, &bu, &bl).unwrap();
+        }
+        let mut solved_at_once = 0;
+        for (t, f) in fs.iter().enumerate() {
+            reference.deactivate();
+            reference.update_vectors(f, &bu, &bl).unwrap();
+            assert_eq!(reference.solve(), Exit::Optimal);
+            let x_ref = reference.x().to_vec();
+            let ids = reference.working_set().to_vec();
+            // Side of each active constraint from the primal solution.
+            let lower: Vec<bool> = ids
+                .iter()
+                .map(|&i| {
+                    let ax: f64 = (0..n).map(|j| a[i * n + j] * x_ref[j]).sum();
+                    (ax - bl[i]).abs() < (ax - bu[i]).abs()
+                })
+                .collect();
+
+            // The optimal set: nothing left to do but confirm it.
+            exact.update_vectors(f, &bu, &bl).unwrap();
+            exact.set_working_set(&ids, &lower);
+            assert_eq!(exact.solve(), Exit::Optimal, "tick {t}");
+            solved_at_once += usize::from(exact.stats().iterations <= 1);
+            // A wrong set (random members, random sides): still the optimum.
+            let wrong: Vec<usize> = (0..m).filter(|_| rng.next() > 0.6).take(n).collect();
+            let wrong_lower: Vec<bool> = wrong.iter().map(|_| rng.next() > 0.0).collect();
+            noisy.update_vectors(f, &bu, &bl).unwrap();
+            noisy.set_working_set(&wrong, &wrong_lower);
+            assert_eq!(noisy.solve(), Exit::Optimal, "tick {t}");
+            for s in [&exact, &noisy] {
+                for (p, q) in s.x().iter().zip(&x_ref) {
+                    assert!(
+                        (p - q).abs() < 1e-8,
+                        "gram {gram_cache} tick {t}: {p} vs {q}"
+                    );
+                }
+            }
+        }
+        assert_eq!(solved_at_once, fs.len(), "gram {gram_cache}");
+    }
+}
+
+/// Integrator MPC `p_{k+1} = p_k + u_k` tracking a sine with `|u| ≤ 0.3`
+/// and `|p| ≤ 0.8`, condensed: rows per stage `[u_k ≤, −u_k ≤, p_k ≤, −p_k ≤]`.
+fn integrator_mpc(nh: usize, p0: f64, t: usize) -> Problem {
+    let pm = DMatrix::from_fn(nh, nh, |i, j| if j <= i { 1.0 } else { 0.0 });
+    let h = pm.transpose() * &pm + DMatrix::identity(nh, nh) * 1e-2;
+    let pref = DVector::from_fn(nh, |k, _| 1.2 * (0.15 * (t + k + 1) as f64).sin());
+    let free = DVector::from_element(nh, p0);
+    let c = pm.transpose() * (&free - &pref);
+    let mut ai = DMatrix::zeros(4 * nh, nh);
+    let mut bi = DVector::zeros(4 * nh);
+    for k in 0..nh {
+        ai[(4 * k, k)] = 1.0;
+        ai[(4 * k + 1, k)] = -1.0;
+        bi[4 * k] = 0.3;
+        bi[4 * k + 1] = 0.3;
+        for j in 0..=k {
+            ai[(4 * k + 2, j)] = 1.0;
+            ai[(4 * k + 3, j)] = -1.0;
+        }
+        bi[4 * k + 2] = 0.8 - p0;
+        bi[4 * k + 3] = 0.8 + p0;
+    }
+    (h, c, DMatrix::zeros(0, nh), DVector::zeros(0), ai, bi)
+}
+
+#[test]
+fn stage_shift_keeps_solutions_and_saves_iterations() {
+    use misa_wbc::qp::StageShift;
+    let nh = 20;
+    for solver in [QpSolver::DaqpRs, QpSolver::DaqpRsBlock] {
+        let mut plain = QpWorkspace::new();
+        let mut shifted = QpWorkspace::new();
+        shifted.set_stage_shift(Some(StageShift {
+            first_row: 0,
+            blocks: 1,
+            stages: nh,
+            rows_per_stage: 4,
+        }));
+        for ws in [&mut plain, &mut shifted] {
+            ws.set_matrices_fixed(true);
+        }
+        let (mut it_plain, mut it_shift) = (0, 0);
+        let mut p0 = 0.0;
+        for t in 0..80 {
+            let p = integrator_mpc(nh, p0, t);
+            let a = solve(&p, solver, Some(&mut plain));
+            let b = solve(&p, solver, Some(&mut shifted));
+            let cold = solve(&p, solver, None);
+            assert_eq!(a.status, QpStatus::Optimal, "{solver:?} t {t}");
+            assert_eq!(b.status, QpStatus::Optimal, "{solver:?} t {t}");
+            assert_kkt(&p, &b, "shifted");
+            assert!((&b.x - &cold.x).amax() < 1e-8, "{solver:?} t {t}");
+            if t > 0 {
+                it_plain += a.iterations;
+                it_shift += b.iterations;
+            }
+            p0 += b.x[0];
+        }
+        assert!(
+            it_shift < it_plain,
+            "{solver:?}: shifted {it_shift} vs plain {it_plain} iterations"
+        );
+        eprintln!("{solver:?}: iterations plain {it_plain}, shifted {it_shift}");
+    }
+}
