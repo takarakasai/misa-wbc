@@ -1717,7 +1717,7 @@ fn solve_qp_daqp_rs(
             n,
             "constraint matrix: column count must match n"
         );
-        if !reused || cm.as_slice() != src.as_slice() {
+        if !reused || !crate::daqp_rs::same_bits(cm.as_slice(), src.as_slice()) {
             a_changed = true;
             cm.clear();
             cm.extend_from_slice(src.as_slice());
@@ -1737,7 +1737,8 @@ fn solve_qp_daqp_rs(
     if let Some(bi) = bi {
         st.bu[me..].copy_from_slice(bi.as_slice());
     }
-    let h_changed = !skip_compare && (!reused || st.h.as_slice() != h.as_slice());
+    let h_changed =
+        !skip_compare && (!reused || !crate::daqp_rs::same_bits(st.h.as_slice(), h.as_slice()));
     if h_changed {
         st.h.clear();
         st.h.extend_from_slice(h.as_slice());
@@ -1745,7 +1746,7 @@ fn solve_qp_daqp_rs(
     st.f.copy_from_slice(c.as_slice());
     let conversion_ns = t0.elapsed().as_nanos() as u64;
     let t1 = Instant::now();
-    let res = if (h_changed && !finite(&st.h)) || (a_changed && !finite(&st.a)) {
+    let res = if a_changed && !crate::daqp_rs::all_finite(&st.a) {
         Err(Exit::NonConvex)
     } else if !reused {
         st.solver.setup(n, m, &st.h, &st.f, &st.a, &st.bu, &st.bl)
