@@ -148,8 +148,10 @@ pub fn to_qp(problem: &OcpProblem) -> OcpQp {
 
 /// Solve an OCP with the backend in `config.solver`: [`QpSolver::Hpipm`]
 /// uses HPIPM's OCP interface (Riccati), [`QpSolver::Daqp`] with feature
-/// `daqp_multistage` DAQP's multistage solver, and every other backend the
-/// stage-ordered QP of [`to_qp`]. Returns the controls stacked by stage
+/// `daqp_multistage` DAQP's multistage solver, [`QpSolver::DaqpRs`] /
+/// [`QpSolver::DaqpRsBlock`] the crate's structured DAQP port
+/// ([`crate::daqp_ocp`]), and every other backend the stage-ordered QP of
+/// [`to_qp`]. Returns the controls stacked by stage
 /// (`x`) and upper-minus-lower multipliers in stage general-constraint
 /// order (`lambda_iq`). Cold solve; see [`solve_ocp_warm`].
 pub fn solve_ocp(problem: &OcpProblem, config: &crate::qp::QpConfig) -> crate::qp::QpSolution {
@@ -157,8 +159,8 @@ pub fn solve_ocp(problem: &OcpProblem, config: &crate::qp::QpConfig) -> crate::q
 }
 
 /// As [`solve_ocp`], keeping solver state in `workspace` between calls
-/// (DAQP multistage keeps its factorisation and working set, shifted one
-/// stage as in MPC when that fits better; QP backends as in
+/// (DAQP multistage and the DAQP port keep their factorisation and working
+/// set, shifted one stage as in MPC when that fits better; QP backends as in
 /// [`crate::qp::solve_qp_warm`]). HPIPM still solves cold.
 pub fn solve_ocp_warm(
     problem: &OcpProblem,
@@ -178,7 +180,170 @@ fn solve_ocp_dispatch(
         crate::qp::QpSolver::Hpipm => solve_ocp_hpipm(problem, config),
         #[cfg(feature = "daqp_multistage")]
         crate::qp::QpSolver::Daqp => solve_ocp_daqp(problem, config, workspace),
+        crate::qp::QpSolver::DaqpRs | crate::qp::QpSolver::DaqpRsBlock => {
+            solve_ocp_daqp_rs(problem, config, workspace)
+        }
         _ => solve_ocp_qp(problem, config, workspace),
+    }
+}
+
+/// The DAQP port on the OCP's least-distance problem from a Riccati
+/// recursion ([`crate::daqp_ocp`]), with block exchanges for
+/// [`QpSolver::DaqpRsBlock`](crate::qp::QpSolver::DaqpRsBlock). With a
+/// workspace, the factorisation, `M` (and `M Mᵀ` once the matrices have
+/// stayed the same) and the working set are kept; the working set is moved
+/// one stage when that fit the latest solve better (`MISA_DAQP_OCP_SHIFT`
+/// = `off` / `always` / `auto`, the default).
+fn solve_ocp_daqp_rs(
+    problem: &OcpProblem,
+    config: &crate::qp::QpConfig,
+    workspace: Option<&mut crate::qp::QpWorkspace>,
+) -> crate::qp::QpSolution {
+    use crate::daqp_ocp::{DaqpOcp, ShiftMode, Stage};
+    use crate::daqp_rs::Exit;
+    use crate::qp::{QpDiagnostics, QpSolution, QpStatus};
+    let n = problem.stages.len();
+    let nu = problem.stages.first().map_or(0, |s| s.r.len());
+    let ng: usize = problem.stages.iter().map(|s| s.upper.len()).sum();
+    let fail = |status: QpStatus, raw: String| QpSolution {
+        x: DVector::zeros(n * nu),
+        objective: f64::NAN,
+        lambda_eq: DVector::zeros(0),
+        lambda_iq: DVector::zeros(ng),
+        status,
+        iterations: 0,
+        diagnostics: Some(QpDiagnostics {
+            raw_status: raw,
+            ..Default::default()
+        }),
+    };
+    let nx = problem.initial.len();
+    let shapes_ok = problem.stages.iter().all(|s| {
+        let g = s.upper.len();
+        s.a.shape() == (nx, nx)
+            && s.b.shape() == (nx, nu)
+            && s.bias.len() == nx
+            && s.q_matrix.shape() == (nx, nx)
+            && s.r_matrix.shape() == (nu, nu)
+            && s.s_matrix.shape() == (nu, nx)
+            && s.q.len() == nx
+            && s.r.len() == nu
+            && s.c.shape() == (g, nx)
+            && s.d.shape() == (g, nu)
+            && s.lower.len() == g
+    });
+    assert!(shapes_ok, "OCP stage dimensions are inconsistent");
+    if n == 0
+        || nx == 0
+        || nu == 0
+        || config.max_iters == 0
+        || !(config.feasibility_tol.is_finite() && config.feasibility_tol > 0.)
+    {
+        if let Some(ws) = workspace {
+            *ws.daqp_ocp_mut() = None;
+        }
+        return fail(QpStatus::NumericalFailure, "InvalidInput".into());
+    }
+    let t0 = std::time::Instant::now();
+    static SHIFT: std::sync::OnceLock<ShiftMode> = std::sync::OnceLock::new();
+    let shift = *SHIFT.get_or_init(|| match std::env::var("MISA_DAQP_OCP_SHIFT").as_deref() {
+        Ok("off") | Ok("0") => ShiftMode::Off,
+        Ok("always") | Ok("1") => ShiftMode::Always,
+        _ => ShiftMode::Auto,
+    });
+    let mut local;
+    let (solver, persistent): (&mut DaqpOcp, bool) = match workspace {
+        Some(ws) => (ws.daqp_ocp_mut().get_or_insert_with(Default::default), true),
+        None => {
+            local = DaqpOcp::default();
+            (&mut local, false)
+        }
+    };
+    solver.shift = shift;
+    solver.full_gram = persistent;
+    let st = &mut solver.ldp.settings;
+    st.primal_tol = config.feasibility_tol;
+    st.iter_limit = config.max_iters;
+    st.block_patience = if config.solver == crate::qp::QpSolver::DaqpRsBlock {
+        2
+    } else {
+        0
+    };
+    // Many constraints are violated at once after a horizon shift: adding
+    // only the larger violations per block iteration stalls less (tuned on
+    // the LIP MPC of examples/ocp_riccati_tune).
+    st.block_add_frac = 0.3;
+    let stages: Vec<Stage> = problem
+        .stages
+        .iter()
+        .map(|s| Stage {
+            a: s.a.as_slice(),
+            b: s.b.as_slice(),
+            bias: s.bias.as_slice(),
+            q_mat: s.q_matrix.as_slice(),
+            r_mat: s.r_matrix.as_slice(),
+            s_mat: s.s_matrix.as_slice(),
+            q: s.q.as_slice(),
+            r: s.r.as_slice(),
+            c: s.c.as_slice(),
+            d: s.d.as_slice(),
+            lower: s.lower.as_slice(),
+            upper: s.upper.as_slice(),
+        })
+        .collect();
+    let conversion_ns = t0.elapsed().as_nanos() as u64;
+    let t1 = std::time::Instant::now();
+    let res = solver.update(problem.initial.as_slice(), &stages);
+    let update_ns = t1.elapsed().as_nanos() as u64;
+    let t2 = std::time::Instant::now();
+    let exit = match res {
+        Ok(()) => solver.solve(),
+        Err(e) => e,
+    };
+    let solve_ns = t2.elapsed().as_nanos() as u64;
+    let status = match exit {
+        Exit::Optimal | Exit::OptimalInexact => QpStatus::Optimal,
+        Exit::IterLimit => QpStatus::MaxIterations,
+        Exit::Infeasible => QpStatus::Infeasible,
+        _ => QpStatus::NumericalFailure,
+    };
+    if !exit.is_solved() {
+        let mut sol = fail(status, format!("DaqpOcp:{exit:?}"));
+        sol.iterations = solver.stats().iterations + solver.stats().block_iterations;
+        return sol;
+    }
+    let x = DVector::from_column_slice(solver.controls());
+    let mut lambda = DVector::zeros(ng);
+    solver.multipliers(lambda.as_mut_slice());
+    let stats = solver.stats();
+    let timing = solver.timing();
+    let shifted = solver.shifted();
+    let objective = rollout_objective(problem, &x, nu);
+    QpSolution {
+        x,
+        objective,
+        lambda_eq: DVector::zeros(0),
+        lambda_iq: lambda,
+        status,
+        iterations: stats.iterations + stats.block_iterations,
+        diagnostics: Some(QpDiagnostics {
+            raw_status: format!(
+                "DaqpOcp:{exit:?}:block_iters={}:fallback={}:scans={}:shift={}:mat_ns={}:vec_ns={}:ldp_ns={}:shift_ns={}",
+                stats.block_iterations,
+                stats.block_fallback,
+                stats.scans,
+                shifted,
+                timing.matrices_ns,
+                timing.vectors_ns,
+                timing.ldp_ns,
+                timing.shift_ns
+            ),
+            conversion_ns,
+            setup_ns: timing.matrices_ns,
+            update_ns,
+            solve_ns,
+            warm_start_used: persistent,
+        }),
     }
 }
 
@@ -370,7 +535,6 @@ fn native_stages(problem: &OcpProblem, nx: usize, nu: usize) -> Vec<NativeStage>
 }
 
 /// Objective of the controls `x` along the rollout from `initial`.
-#[cfg(any(feature = "hpipm", feature = "daqp_multistage"))]
 fn rollout_objective(problem: &OcpProblem, x: &DVector<f64>, nu: usize) -> f64 {
     let mut state = problem.initial.clone();
     let mut objective = 0.;
@@ -562,6 +726,7 @@ mod tests {
         v.push(QpSolver::Hpipm);
         #[cfg(feature = "daqp")]
         v.push(QpSolver::Daqp);
+        v.extend([QpSolver::DaqpRs, QpSolver::DaqpRsBlock]);
         #[cfg(feature = "piqp")]
         v.extend([QpSolver::PiqpSparse, QpSolver::PiqpMultistage]);
         v

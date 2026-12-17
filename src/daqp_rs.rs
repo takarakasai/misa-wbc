@@ -24,7 +24,9 @@
 //! step, the cycle guard, iterative refinement, and hot start (working set
 //! and factors kept between solves). Not ported: simple bounds as a separate
 //! class, soft constraints, branch and bound, hierarchical QPs, AVIs, the
-//! proximal method for singular Hessians, equality elimination, multistage.
+//! proximal method for singular Hessians, equality elimination, multistage
+//! (for OCPs see [`crate::daqp_ocp`], which builds the least-distance
+//! problem by a Riccati recursion and solves it with this solver).
 
 // Index loops mirror the C original; rewriting them as iterator chains would
 // obscure the correspondence.
@@ -127,6 +129,42 @@ fn mat_vec(mm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
     }
 }
 
+/// As [`mat_vec`], with row `i` nonzero in its first `ext[i]` entries only
+/// (and `x` used up to its length): rows that end early (e.g. the staircase
+/// `M` of an OCP) cost less.
+fn mat_vec_ext(mm: &[f64], n: usize, ext: &[usize], x: &[f64], out: &mut [f64]) {
+    let m = out.len();
+    let xl = x.len().min(n);
+    let mut i = 0;
+    while i + 4 <= m {
+        let e = ext[i..i + 4].iter().copied().max().unwrap_or(0).min(xl);
+        let base = i * n;
+        let m0 = &mm[base..base + e];
+        let m1 = &mm[base + n..base + n + e];
+        let m2 = &mm[base + 2 * n..base + 2 * n + e];
+        let m3 = &mm[base + 3 * n..base + 3 * n + e];
+        let x = &x[..e];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..e {
+            let xk = x[k];
+            s0 += m0[k] * xk;
+            s1 += m1[k] * xk;
+            s2 += m2[k] * xk;
+            s3 += m3[k] * xk;
+        }
+        out[i] = s0;
+        out[i + 1] = s1;
+        out[i + 2] = s2;
+        out[i + 3] = s3;
+        i += 4;
+    }
+    while i < m {
+        let e = ext[i].min(xl);
+        out[i] = dot(&mm[i * n..i * n + e], &x[..e]);
+        i += 1;
+    }
+}
+
 /// Whether two slices hold the same bit patterns (as a comparison of the
 /// values, except that `0.0` and `-0.0` differ and equal NaNs are the
 /// same). Much faster than `==` on long slices, which cannot be vectorised.
@@ -184,6 +222,11 @@ pub struct Settings {
     pub block_patience: usize,
     /// Upper limit on block iterations per solve.
     pub block_limit: usize,
+    /// A block iteration adds only the violated constraints whose
+    /// violation is at least this fraction of the largest one (0: all).
+    /// Fewer additions per iteration make the block phase stall less often
+    /// on problems where many constraints are violated at once.
+    pub block_add_frac: f64,
     /// Proximal regularisation for a singular `H` (DAQP's `eps_prox`): the
     /// magnitude is used, and raised to `sqrt(zero_tol)·max|H_ii|` if it is
     /// smaller. A positive definite `H` is solved without it.
@@ -214,6 +257,7 @@ impl Default for Settings {
             refactor_tol: 1e-9,
             block_patience: 0,
             block_limit: 50,
+            block_add_frac: 0.0,
             gram_cache: true,
             eps_prox: -1e-6,
             eta_prox: -1.0,
@@ -282,8 +326,10 @@ pub struct Daqp {
     bu: Vec<f64>,
     bl: Vec<f64>,
     // LDP
-    rinv: Vec<f64>, // packed upper triangular, row i holds columns i..n
-    mm: Vec<f64>,   // M = A Rinv, rows normalised (m x n)
+    rinv: Vec<f64>,   // packed upper triangular, row i holds columns i..n
+    mm: Vec<f64>,     // M = A Rinv, rows normalised (m x n)
+    mext: Vec<usize>, // row i of M is zero after its first mext[i] entries
+    v_zero: bool,     // v == 0 (f == 0, e.g. a least-distance problem)
     scaling: Vec<f64>,
     v: Vec<f64>,
     dupper: Vec<f64>,
@@ -314,6 +360,9 @@ pub struct Daqp {
     stats: Stats,
     block_rm: Vec<usize>,
     block_cand: Vec<(f64, usize, bool)>,
+    // Scratch of rebuild_working_set / refactor_tail: the candidates
+    rb_ids: Vec<usize>,
+    rb_tail: Vec<(usize, bool)>,
     // Target marks for set_working_set (0 none, 1 upper, 2 lower)
     ws_mark: Vec<u8>,
     // Cached columns of M M' (slot -> column of length m)
@@ -499,6 +548,113 @@ impl Daqp {
         changes
     }
 
+    /// As [`Daqp::set_working_set`], but factorises `M_W M_Wᵀ` of the new
+    /// working set at once (a dense LDLᵀ from the cached `M Mᵀ`, constraints
+    /// with a pivot below `pivot_tol` skipped) instead of updating the
+    /// factors one constraint at a time: faster when most of the set
+    /// changes, e.g. when it moves one stage in MPC. Needs all of `M Mᵀ`
+    /// ([`Daqp::precompute_gram`]); otherwise, or with equalities in the
+    /// working set, it falls back on [`Daqp::set_working_set`]. Returns the
+    /// size of the new working set.
+    pub fn rebuild_working_set(&mut self, ids: &[usize], lower: &[bool]) -> usize {
+        if !self.ready || !self.gram_full || self.sing_ind != NONE {
+            return self.set_working_set(ids, lower);
+        }
+        if self.ws[..self.n_active]
+            .iter()
+            .any(|&id| self.sense[id] & IMMUTABLE != 0)
+        {
+            return self.set_working_set(ids, lower);
+        }
+        let mut tail = std::mem::take(&mut self.rb_tail);
+        tail.clear();
+        tail.extend(
+            ids.iter()
+                .enumerate()
+                .map(|(k, &id)| (id, lower.get(k).copied().unwrap_or(false))),
+        );
+        self.refactor_tail(0, &tail);
+        self.rb_tail = tail;
+        self.n_active
+    }
+
+    /// Keep the first `p` constraints of the working set (and their rows of
+    /// the factors), replace the rest by `tail` (id, at lower) and factorise
+    /// the new rows at once from the cached `M Mᵀ` (needs `gram_full` and
+    /// no equality after position `p`): the new rows against the kept ones
+    /// by forward substitution, then a dense LDLᵀ of the Schur complement,
+    /// skipping a constraint whose pivot is below `pivot_tol` and keeping at
+    /// most `n` in all. Multipliers of the new rows are set to ±1 (their
+    /// side), as for a warm start.
+    fn refactor_tail(&mut self, p: usize, tail: &[(usize, bool)]) {
+        let (n, m) = (self.n, self.m);
+        debug_assert!(self.gram_full && p <= self.n_active);
+        for i in p..self.n_active {
+            let id = self.ws[i];
+            self.sense[id] &= !ACTIVE;
+        }
+        self.n_active = p;
+        self.sing_ind = NONE;
+        self.reuse_ind = self.reuse_ind.min(p);
+        // Candidates (no duplicates, no zero rows or equalities)
+        let mut cand = std::mem::take(&mut self.rb_ids);
+        cand.clear();
+        for &(id, lo) in tail {
+            if id >= m || self.sense[id] & (ACTIVE | ZERO_ROW | IMMUTABLE) != 0 {
+                continue;
+            }
+            self.sense[id] |= ACTIVE;
+            if lo {
+                self.sense[id] |= LOWER;
+            } else {
+                self.sense[id] &= !LOWER;
+            }
+            cand.push(id);
+        }
+        // Append the candidates one by one, each row of L by forward
+        // substitution against the rows before it (row-wise Crout, the same
+        // arithmetic as update_ldl_add, without its pivoting and refinement).
+        let tol = self.settings.pivot_tol;
+        let mut r = p;
+        for &id in &cand {
+            if r >= n {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            let col = &self.gram[id * m..(id + 1) * m]; // gram_full: slot == id
+            let base = arsum(r);
+            let (prev, new) = self.l.split_at_mut(base);
+            let z = &mut new[..r];
+            let mut disp = 0;
+            for q in 0..r {
+                let v = col[self.ws[q]] - dot(&prev[disp..disp + q], &z[..q]);
+                z[q] = v;
+                disp += q + 1;
+            }
+            let mut dr = col[id];
+            for q in 0..r {
+                let zq = z[q];
+                let lq = zq / self.d[q];
+                z[q] = lq;
+                dr -= zq * lq;
+            }
+            if dr.is_nan() || dr < tol {
+                self.sense[id] &= !ACTIVE;
+                continue;
+            }
+            self.ws[r] = id;
+            self.d[r] = dr;
+            self.lam[r] = if self.sense[id] & LOWER != 0 {
+                -1.0
+            } else {
+                1.0
+            };
+            r += 1;
+        }
+        self.n_active = r;
+        self.rb_ids = cand;
+    }
+
     /// Set up a new problem (cold). `h` is `n x n`, `a` is `m x n`, both
     /// row-major.
     pub fn setup(
@@ -523,6 +679,8 @@ impl Daqp {
         self.rext.clear();
         self.rext.resize(n, 0);
         self.mm.resize(m * n, 0.0);
+        self.mext.clear();
+        self.mext.resize(m, n);
         self.scaling.resize(m, 1.0);
         self.v.resize(n, 0.0);
         self.dupper.resize(m, 0.0);
@@ -767,6 +925,10 @@ impl Daqp {
                 self.sense[row] = base;
             }
         }
+        for row in 0..m {
+            let r = &self.mm[row * n..(row + 1) * n];
+            self.mext[row] = r.iter().rposition(|&x| x != 0.0).map_or(0, |p| p + 1);
+        }
         self.m_valid = true;
         self.reset_workspace();
         self.pending_activate = true;
@@ -816,8 +978,13 @@ impl Daqp {
         }
         // d = S b + M v
         self.reuse_ind = 0;
+        self.v_zero = self.v.iter().all(|&x| x == 0.0);
         for i in 0..m {
-            let mv = dot(&self.mm[i * n..(i + 1) * n], &self.v);
+            let mv = if self.v_zero {
+                0.0
+            } else {
+                dot(&self.mm[i * n..i * n + self.mext[i]], &self.v)
+            };
             self.dupper[i] = bu[i] * self.scaling[i] + mv;
             self.dlower[i] = bl[i] * self.scaling[i] + mv;
         }
@@ -1190,7 +1357,7 @@ impl Daqp {
 
     #[inline(always)]
     fn row(&self, id: usize) -> &[f64] {
-        &self.mm[id * self.n..(id + 1) * self.n]
+        &self.mm[id * self.n..id * self.n + self.mext[id]]
     }
 
     #[inline(always)]
@@ -1358,23 +1525,15 @@ impl Daqp {
         let n_update = na - rm_ind - 1;
         let l = &mut self.l;
         let w = &mut self.zldl[rm_ind..];
-        // Remove column rm_ind and move the rows below up
-        let mut new_disp = arsum(rm_ind);
-        let mut old_disp = new_disp + rm_ind + 1;
-        let mut w_count = 0;
-        for i in rm_ind + 1..na {
-            for j in 0..i {
-                if j != rm_ind {
-                    l[new_disp] = l[old_disp];
-                    new_disp += 1;
-                } else {
-                    w[w_count] = l[old_disp];
-                    w_count += 1;
-                }
-                old_disp += 1;
-            }
-            old_disp += 1;
-            new_disp += 1;
+        // Remove column rm_ind and move the rows below up: new row i − 1 is
+        // old row i without its entry rm_ind (which goes to w). Packed rows
+        // only move to lower addresses, so the copies may overlap.
+        for (w_count, i) in (rm_ind + 1..na).enumerate() {
+            let old = arsum(i);
+            let new = arsum(i - 1);
+            w[w_count] = l[old + rm_ind];
+            l.copy_within(old..old + rm_ind, new);
+            l.copy_within(old + rm_ind + 1..old + i, new + rm_ind);
         }
         // Algorithm C1 in Gill et al. 1974 for the rank-one update
         let mut alpha = self.d[rm_ind];
@@ -1413,9 +1572,17 @@ impl Daqp {
     }
 
     /// y -= M_W' dlam
-    fn sub_working_set_rows(mm: &[f64], n: usize, ws: &[usize], dlam: &[f64], y: &mut [f64]) {
+    fn sub_working_set_rows(
+        mm: &[f64],
+        n: usize,
+        ext: &[usize],
+        ws: &[usize],
+        dlam: &[f64],
+        y: &mut [f64],
+    ) {
         for (i, &id) in ws.iter().enumerate() {
-            axmy(&mut y[..n], dlam[i], &mm[id * n..(id + 1) * n]);
+            let e = ext[id];
+            axmy(&mut y[..e], dlam[i], &mm[id * n..id * n + e]);
         }
     }
 
@@ -1431,7 +1598,14 @@ impl Daqp {
         for it in 0..2 {
             // r = m - M_W' c
             self.zldl[..n].copy_from_slice(&self.mm[add_ind * n..(add_ind + 1) * n]);
-            Self::sub_working_set_rows(&self.mm, n, &self.ws[..k], &self.scratch, &mut self.zldl);
+            Self::sub_working_set_rows(
+                &self.mm,
+                n,
+                &self.mext,
+                &self.ws[..k],
+                &self.scratch,
+                &mut self.zldl,
+            );
             rr[it] = dot(&self.zldl[..n], &self.zldl[..n]);
             if it == 1 {
                 break;
@@ -1486,6 +1660,7 @@ impl Daqp {
         Self::sub_working_set_rows(
             &self.mm,
             n,
+            &self.mext,
             &self.ws[..self.n_active],
             &self.lam_star,
             &mut self.u,
@@ -1496,7 +1671,7 @@ impl Daqp {
     /// mu = M u for all constraints.
     fn compute_mu(&mut self) {
         self.stats.scans += 1;
-        mat_vec(&self.mm, self.n, &self.u, &mut self.mu);
+        mat_vec_ext(&self.mm, self.n, &self.mext, &self.u, &mut self.mu);
     }
 
     // ─── Cached columns of M M' ──────────────────────────────────────────
@@ -1518,14 +1693,21 @@ impl Daqp {
         self.gram.resize(m * m, 0.0);
         self.gram_owner.clear();
         self.gram_owner.extend(0..m);
-        for id in 0..m {
-            self.gram_slot[id] = id;
-            mat_vec(
-                &self.mm,
-                n,
-                &self.mm[id * n..(id + 1) * n],
-                &mut self.gram[id * m..(id + 1) * m],
-            );
+        // Lower triangle by rows (row i against rows 0..=i, each up to the
+        // shorter extent), then mirrored.
+        for i in 0..m {
+            self.gram_slot[i] = i;
+            let ei = self.mext[i];
+            let ri = &self.mm[i * n..i * n + ei];
+            for j in 0..=i {
+                let e = ei.min(self.mext[j]);
+                self.gram[i * m + j] = dot(&ri[..e], &self.mm[j * n..j * n + e]);
+            }
+        }
+        for i in 0..m {
+            for j in 0..i {
+                self.gram[j * m + i] = self.gram[i * m + j];
+            }
         }
         self.gram_full = true;
     }
@@ -1564,10 +1746,11 @@ impl Daqp {
         };
         self.gram_slot[id] = slot;
         self.stats.gram_misses += 1;
-        mat_vec(
+        mat_vec_ext(
             &self.mm,
             n,
-            &self.mm[id * n..(id + 1) * n],
+            &self.mext,
+            &self.mm[id * n..id * n + self.mext[id]],
             &mut self.gram[slot * m..(slot + 1) * m],
         );
         slot
@@ -1724,7 +1907,14 @@ impl Daqp {
         }
         self.reuse_ind = 0;
         self.zldl[..n].fill(0.0);
-        Self::sub_working_set_rows(&self.mm, n, &self.ws[..na], &self.lam_star, &mut self.zldl);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.lam_star,
+            &mut self.zldl,
+        );
         let rmax = self.zldl[..n].iter().fold(0.0f64, |a, r| a.max(r.abs()));
         let p1: f64 = self.lam_star[..na].iter().map(|l| l.abs()).sum();
         rmax <= self.settings.zero_tol * p1
@@ -1801,7 +1991,14 @@ impl Daqp {
         for i in 0..na {
             self.lam_star[i] += self.xldl[i];
         }
-        Self::sub_working_set_rows(&self.mm, n, &self.ws[..na], &self.xldl, &mut self.u);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.xldl,
+            &mut self.u,
+        );
         self.fval = dot(&self.u, &self.u);
     }
 
@@ -1839,7 +2036,14 @@ impl Daqp {
         }
         self.solve_working_set();
         self.zldl[..n].fill(0.0);
-        Self::sub_working_set_rows(&self.mm, n, &self.ws[..na], &self.xldl, &mut self.zldl);
+        Self::sub_working_set_rows(
+            &self.mm,
+            n,
+            &self.mext,
+            &self.ws[..na],
+            &self.xldl,
+            &mut self.zldl,
+        );
         dfval += 0.5 * dot(&self.zldl[..n], &self.zldl[..n]);
         Self::apply_rinv(&self.rinv, n, &mut self.zldl);
         for i in 0..n {
@@ -1973,6 +2177,52 @@ impl Daqp {
                 }
             }
             self.stats.block_iterations += 1;
+            cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // Only the constraints violated by at least block_add_frac of
+            // the largest violation enter (all of them with 0)
+            if let Some(&(worst, _, _)) = cand.first() {
+                let frac = self.settings.block_add_frac;
+                cand.retain(|c| c.0 <= frac * worst);
+            }
+            // Apply the changes one by one (updates of the factors) or by
+            // refactorising from the first removed constraint on, whichever
+            // costs less.
+            let na = self.n_active;
+            let first = rm
+                .iter()
+                .filter_map(|id| self.ws[..na].iter().position(|w| w == id))
+                .min()
+                .unwrap_or(na);
+            let seq_cost: f64 = rm
+                .iter()
+                .filter_map(|id| self.ws[..na].iter().position(|w| w == id))
+                .map(|pos| ((na - pos) * na) as f64)
+                .sum::<f64>()
+                + cand.len() as f64 * (na * na) as f64 * 0.5;
+            let t = (na - first + cand.len()) as f64;
+            let pf = first as f64;
+            let tail_cost = t * pf * pf * 0.5 + t * t * pf * 0.5 + t * t * t / 6.0;
+            let has_eq = self.ws[first..na]
+                .iter()
+                .any(|&id| self.sense[id] & IMMUTABLE != 0);
+            if self.gram_full && !has_eq && tail_cost < seq_cost {
+                let mut tail = std::mem::take(&mut self.rb_tail);
+                tail.clear();
+                for &id in &self.ws[first..na] {
+                    if !rm.contains(&id) {
+                        tail.push((id, self.sense[id] & LOWER != 0));
+                    }
+                }
+                for &(_, j, upper) in &cand {
+                    tail.push((j, !upper));
+                }
+                let before = self.n_active;
+                self.refactor_tail(first, &tail);
+                self.stats.block_changes +=
+                    rm.len() + (self.n_active + rm.len()).saturating_sub(before);
+                self.rb_tail = tail;
+                continue;
+            }
             let mut broken = false;
             for &id in &rm {
                 let Some(pos) = self.ws[..self.n_active].iter().position(|&w| w == id) else {
@@ -1988,7 +2238,6 @@ impl Daqp {
             if broken {
                 break;
             }
-            cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             for &(_, j, upper) in &cand {
                 if self.n_active >= n {
                     break;
