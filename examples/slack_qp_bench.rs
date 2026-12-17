@@ -70,7 +70,9 @@ fn ticks(count: usize, amp: f64) -> Vec<Tick> {
         .position(|j| j.name == "panda_joint7")
         .expect("panda_joint7");
     let limits = tasks::JointLimitCbf {
-        q_min: DVector::from_vec(vec![-2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -0.0873, -2.9671]),
+        q_min: DVector::from_vec(vec![
+            -2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -0.0873, -2.9671,
+        ]),
         q_max: DVector::from_vec(vec![2.9671, 1.8326, 2.9671, 0.0, 2.9671, 3.8223, 2.9671]),
         v_max: DVector::from_vec(vec![2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61]),
         a_max: DVector::from_vec(vec![15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0]),
@@ -156,7 +158,17 @@ fn qp1(t: &Tick) -> Qp {
         bu.push(t.ub[i]);
         bl.push(t.lb[i]);
     }
-    Qp { n: N, m: 4, h: row_major(&h), f: f.as_slice().to_vec(), a: row_major(&a), bu, bl, soft_from: 4, soft_rho: 0.0 }
+    Qp {
+        n: N,
+        m: 4,
+        h: row_major(&h),
+        f: f.as_slice().to_vec(),
+        a: row_major(&a),
+        bu,
+        bl,
+        soft_from: 4,
+        soft_rho: 0.0,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -169,7 +181,10 @@ enum Kind {
 
 /// Slack weight `W` (env `W_SLACK`, default 1).
 fn w_slack() -> f64 {
-    std::env::var("W_SLACK").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0)
+    std::env::var("W_SLACK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0)
 }
 const RHO_L1: f64 = 10.0;
 
@@ -232,7 +247,17 @@ fn qp2_explicit(t: &Tick, kind: Kind, ridge: f64, slack_ridge: f64, scaled: bool
         bu[rw] = BIG;
         bl[rw] = 0.0;
     }
-    Qp { n, m, h: row_major(&h), f: f.as_slice().to_vec(), a: row_major(&a), bu, bl, soft_from: m, soft_rho: 0.0 }
+    Qp {
+        n,
+        m,
+        h: row_major(&h),
+        f: f.as_slice().to_vec(),
+        a: row_major(&a),
+        bu,
+        bl,
+        soft_from: m,
+        soft_rho: 0.0,
+    }
 }
 
 /// The slack QP with the slacks eliminated: n = 7, 4 hard rows and 7 soft
@@ -258,7 +283,17 @@ fn qp2_soft(t: &Tick, kind: Kind, ridge: f64) -> Qp {
         Kind::Quad => 1.0 / w_slack(),
         Kind::L1 => 0.0, // set per variant (not supported by the port yet)
     };
-    Qp { n: N, m, h: row_major(&hv), f: fv.as_slice().to_vec(), a: row_major(&a), bu, bl, soft_from: 4, soft_rho: rho }
+    Qp {
+        n: N,
+        m,
+        h: row_major(&hv),
+        f: fv.as_slice().to_vec(),
+        a: row_major(&a),
+        bu,
+        bl,
+        soft_from: 4,
+        soft_rho: rho,
+    }
 }
 
 /// Objective of the original slack QP (q̈ part with the unridged H, plus
@@ -270,7 +305,9 @@ fn judge(t: &Tick, kind: Kind, qdd: &[f64]) -> (f64, f64) {
     let mut obj = 0.5 * (x.transpose() * &hv * &x)[(0, 0)] + fv.dot(&x);
     let tau = &t.m * &x;
     for i in 0..N {
-        let w = (tau[i] - (TAU_MAX[i] - t.h[i])).max(-TAU_MAX[i] - t.h[i] - tau[i]).max(0.0);
+        let w = (tau[i] - (TAU_MAX[i] - t.h[i]))
+            .max(-TAU_MAX[i] - t.h[i] - tau[i])
+            .max(0.0);
         obj += match kind {
             Kind::Quad => 0.5 * w_slack() * w * w,
             Kind::L1 => RHO_L1 * w,
@@ -293,21 +330,31 @@ struct Run {
 
 fn run(qps: &[Qp], settings: &Settings, repeat: usize) -> Run {
     let mut best = vec![f64::INFINITY; qps.len()];
-    let mut out = Run { times: vec![], fails: 0, sols: vec![], prox: false, iters: vec![] };
+    let mut out = Run {
+        times: vec![],
+        fails: 0,
+        sols: vec![],
+        prox: false,
+        iters: vec![],
+    };
     for rep in 0..repeat {
         let mut d = Daqp::new(settings.clone());
         for (k, qp) in qps.iter().enumerate() {
             let t0 = Instant::now();
             let ok = if !d.is_ready() || d.n() != qp.n || d.m() != qp.m {
-                let ok = d.setup(qp.n, qp.m, &qp.h, &qp.f, &qp.a, &qp.bu, &qp.bl).is_ok();
+                let ok = d
+                    .setup(qp.n, qp.m, &qp.h, &qp.f, &qp.a, &qp.bu, &qp.bl)
+                    .is_ok();
                 if ok && qp.soft_rho > 0.0 {
-                    let rho: Vec<f64> =
-                        (0..qp.m).map(|i| if i >= qp.soft_from { qp.soft_rho } else { 0.0 }).collect();
+                    let rho: Vec<f64> = (0..qp.m)
+                        .map(|i| if i >= qp.soft_from { qp.soft_rho } else { 0.0 })
+                        .collect();
                     d.set_soft(&rho);
                 }
                 ok
             } else {
-                d.update_matrices(&qp.h, &qp.a).is_ok() && d.update_vectors(&qp.f, &qp.bu, &qp.bl).is_ok()
+                d.update_matrices(&qp.h, &qp.a).is_ok()
+                    && d.update_vectors(&qp.f, &qp.bu, &qp.bl).is_ok()
             };
             let exit = if ok { d.solve() } else { Exit::Infeasible };
             let dt = t0.elapsed().as_secs_f64() * 1e6;
@@ -333,9 +380,18 @@ fn pct(v: &[f64], p: f64) -> f64 {
 }
 
 fn main() {
-    let count: usize = std::env::var("TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-    let amp: f64 = std::env::var("AMP").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
-    let repeat: usize = std::env::var("BENCH_REPEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+    let count: usize = std::env::var("TICKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let amp: f64 = std::env::var("AMP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2.0);
+    let repeat: usize = std::env::var("BENCH_REPEAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let data = ticks(count, amp);
 
     if let Some(path) = std::env::args().nth(1) {
@@ -350,11 +406,16 @@ fn main() {
             buf.extend(t.ub.iter());
         }
         let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::File::create(&path).unwrap().write_all(&bytes).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
         eprintln!("wrote {path}");
     }
 
-    println!("qp,method,fails,prox,med_us,p99_us,max_us,iters_med,obj_gap_max,hard_viol_max,slack_active_ticks");
+    println!(
+        "qp,method,fails,prox,med_us,p99_us,max_us,iters_med,obj_gap_max,hard_viol_max,slack_active_ticks"
+    );
     let st = Settings::default();
     let qp1s: Vec<Qp> = data.iter().map(qp1).collect();
     let r = run(&qp1s, &st, repeat);
@@ -362,16 +423,29 @@ fn main() {
 
     for (kind, name) in [(Kind::Quad, "qp2"), (Kind::L1, "qp2l1")] {
         let mut runs: Vec<(String, Run, bool)> = vec![];
-        let ex: Vec<Qp> = data.iter().map(|t| qp2_explicit(t, kind, 0.0, 0.0, false)).collect();
+        let ex: Vec<Qp> = data
+            .iter()
+            .map(|t| qp2_explicit(t, kind, 0.0, 0.0, false))
+            .collect();
         runs.push(("explicit".into(), run(&ex, &st, repeat), true));
         if kind == Kind::Quad {
-            let ex: Vec<Qp> = data.iter().map(|t| qp2_explicit(t, kind, 0.0, 0.0, true)).collect();
+            let ex: Vec<Qp> = data
+                .iter()
+                .map(|t| qp2_explicit(t, kind, 0.0, 0.0, true))
+                .collect();
             runs.push(("explicit_scaled".into(), run(&ex, &st, repeat), true));
         }
         for ridge in [1e-8, 1e-6, 1e-4] {
             let sr = if kind == Kind::L1 { ridge } else { 0.0 };
-            let ex: Vec<Qp> = data.iter().map(|t| qp2_explicit(t, kind, ridge, sr, false)).collect();
-            runs.push((format!("explicit_ridge{ridge:e}"), run(&ex, &st, repeat), true));
+            let ex: Vec<Qp> = data
+                .iter()
+                .map(|t| qp2_explicit(t, kind, ridge, sr, false))
+                .collect();
+            runs.push((
+                format!("explicit_ridge{ridge:e}"),
+                run(&ex, &st, repeat),
+                true,
+            ));
         }
         if kind == Kind::Quad {
             for ridge in [0.0, 1e-8, 1e-6, 1e-4] {
@@ -382,13 +456,26 @@ fn main() {
         // Reference objective per tick: best over all methods.
         let objs: Vec<Vec<f64>> = runs
             .iter()
-            .map(|(_, r, _)| r.sols.iter().zip(&data).map(|(x, t)| judge(t, kind, &x[..N]).0).collect())
+            .map(|(_, r, _)| {
+                r.sols
+                    .iter()
+                    .zip(&data)
+                    .map(|(x, t)| judge(t, kind, &x[..N]).0)
+                    .collect()
+            })
             .collect();
         let best: Vec<f64> = (0..data.len())
             .map(|k| objs.iter().map(|o| o[k]).fold(f64::INFINITY, f64::min))
             .collect();
         for (label, r, _) in &runs {
-            report(name, &format!("daqp_rs_{label}"), r, Some(&best), &data, kind);
+            report(
+                name,
+                &format!("daqp_rs_{label}"),
+                r,
+                Some(&best),
+                &data,
+                kind,
+            );
         }
     }
 }
@@ -403,7 +490,9 @@ fn report(qp: &str, method: &str, r: &Run, best: Option<&[f64]>, data: &[Tick], 
             gap = gap.max((o - best[k]) / best[k].abs().max(1.0));
             viol = viol.max(v);
             let tau = &t.m * DVector::from_column_slice(&x[..N]);
-            if (0..N).any(|i| tau[i] > TAU_MAX[i] - t.h[i] + 1e-6 || tau[i] < -TAU_MAX[i] - t.h[i] - 1e-6) {
+            if (0..N).any(|i| {
+                tau[i] > TAU_MAX[i] - t.h[i] + 1e-6 || tau[i] < -TAU_MAX[i] - t.h[i] - 1e-6
+            }) {
                 active += 1;
             }
         }

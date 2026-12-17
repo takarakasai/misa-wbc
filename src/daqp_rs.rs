@@ -1533,13 +1533,23 @@ impl Daqp {
             let m = self.m;
             let slot = self.gram_col(add_ind);
             let col = &self.gram[slot * m..(slot + 1) * m];
-            sum = col[add_ind] + if self.n_soft > 0 { self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind] } else { 0.0 };
+            sum = col[add_ind]
+                + if self.n_soft > 0 {
+                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
+                } else {
+                    0.0
+                };
             for i in 0..k {
                 self.l[ns + i] = col[self.ws[i]];
             }
         } else {
             let mi = &self.mm[add_ind * n..(add_ind + 1) * n];
-            sum = dot(mi, mi) + if self.n_soft > 0 { self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind] } else { 0.0 };
+            sum = dot(mi, mi)
+                + if self.n_soft > 0 {
+                    self.soft[add_ind] * self.scaling[add_ind] * self.scaling[add_ind]
+                } else {
+                    0.0
+                };
             for i in 0..k {
                 let id = self.ws[i];
                 self.l[ns + i] = dot(&self.mm[id * n..(id + 1) * n], mi);
@@ -2062,7 +2072,8 @@ impl Daqp {
         self.reuse_ind = 0;
         for i in 0..na {
             let id = self.ws[i];
-            self.xldl[i] = dot(self.row(id), &self.u) - self.bound(id) - self.rho(id) * self.lam_star[i];
+            self.xldl[i] =
+                dot(self.row(id), &self.u) - self.bound(id) - self.rho(id) * self.lam_star[i];
         }
         self.solve_working_set();
         for i in 0..na {

@@ -805,7 +805,9 @@ fn soft_constraints_match_explicit_slacks() {
             // Soft form: n variables, rows mh.. soft.
             let m = mh + ms;
             if step == 0 {
-                d_soft.setup(n, m, &rm(&h), f.as_slice(), &rm(&a), &bu, &bl).unwrap();
+                d_soft
+                    .setup(n, m, &rm(&h), f.as_slice(), &rm(&a), &bu, &bl)
+                    .unwrap();
                 let mut w = vec![0.0; mh];
                 w.extend(&rho);
                 d_soft.set_soft(&w);
@@ -842,21 +844,28 @@ fn soft_constraints_match_explicit_slacks() {
                 ble[rs] = 0.0;
             }
             if step == 0 {
-                d_expl.setup(ne, me, &rm(&he), &fe, &rm(&ae), &bue, &ble).unwrap();
+                d_expl
+                    .setup(ne, me, &rm(&he), &fe, &rm(&ae), &bue, &ble)
+                    .unwrap();
             } else {
                 d_expl.update_matrices(&rm(&he), &rm(&ae)).unwrap();
                 d_expl.update_vectors(&fe, &bue, &ble).unwrap();
             }
             let es = d_soft.solve();
             let ee = d_expl.solve();
-            assert!(es.is_solved() && ee.is_solved(), "trial {trial} step {step}: {es:?} {ee:?}");
+            assert!(
+                es.is_solved() && ee.is_solved(),
+                "trial {trial} step {step}: {es:?} {ee:?}"
+            );
             // Same objective (x may differ along the null space of a singular H).
             let obj = |x: &[f64]| {
                 let x = DVector::from_column_slice(&x[..n]);
                 let ax = &a * &x;
                 let mut o = 0.5 * (x.transpose() * &h * &x)[(0, 0)] + f.dot(&x);
                 for i in 0..ms {
-                    let v = (ax[mh + i] - bu[mh + i]).max(bl[mh + i] - ax[mh + i]).max(0.0);
+                    let v = (ax[mh + i] - bu[mh + i])
+                        .max(bl[mh + i] - ax[mh + i])
+                        .max(0.0);
                     o += 0.5 * v * v / rho[i];
                 }
                 o
@@ -868,7 +877,10 @@ fn soft_constraints_match_explicit_slacks() {
             );
             if !singular {
                 for k in 0..n {
-                    assert!((d_soft.x()[k] - d_expl.x()[k]).abs() < 1e-6, "trial {trial} step {step} x[{k}]");
+                    assert!(
+                        (d_soft.x()[k] - d_expl.x()[k]).abs() < 1e-6,
+                        "trial {trial} step {step} x[{k}]"
+                    );
                 }
             }
         }
