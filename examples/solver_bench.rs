@@ -25,7 +25,9 @@
 //!   for scaling.
 //! - `ocp_N{16,32,64}`: the same LIP-ZMP MPC **uncondensed** (state
 //!   [c, ċ] per axis, ZMP input), solved through `ocp::solve_ocp(_warm)`:
-//!   HPIPM and DAQP (`daqp_multistage`) by Riccati recursion, every other
+//!   HPIPM, DAQP (`daqp_multistage`) and the crate's DAQP port
+//!   (`daqp_rs`, `daqp_rs_block`: `daqp_ocp`, a least-distance problem from
+//!   a Riccati recursion) by structure-exploiting solvers, every other
 //!   backend on the stage-ordered QP (`piqp_multistage` finds its block
 //!   structure; `daqp_qp` is DAQP's dense solver on that QP). Judged by
 //!   the rollout of the controls (constraint violation and objective gap
@@ -41,6 +43,10 @@
 //! `daqp_rs_block_fixed_shift` additionally declare the MPC's stage
 //! structure (`QpWorkspace::set_stage_shift`), so each warm solve starts
 //! from the previous working set moved one stage forward.
+//!
+//! `BENCH_REPEAT=k` runs every sequence k times and keeps the smallest time
+//! of each solve (filters the noise of a shared machine); `OCP_TRACE=1`
+//! prints every warm OCP solve with its diagnostics.
 //!
 //! Per scenario × backend × mode (cold = no workspace, warm = one
 //! persistent [`QpWorkspace`] across the sequence; each stops after
@@ -676,6 +682,8 @@ struct Row {
     max_us: f64,
     med_iter: usize,
     max_dx: f64,
+    /// Time of each solve, in order (µs).
+    ticks: Vec<f64>,
 }
 
 /// Wall-clock budget per scenario × backend × mode (env BENCH_BUDGET_S, default 10 s).
@@ -753,19 +761,37 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
                 None => ocp::solve_ocp(p, &cfg),
             };
             dt = t0.elapsed();
+            if let (true, Some(d)) = (warm && std::env::var("OCP_TRACE").is_ok(), &s.diagnostics) {
+                eprintln!(
+                    "{} {} tick {i}: {:.1} us iters {} update {:.1} solve {:.1} {}",
+                    sc.name,
+                    solver.0,
+                    dt.as_secs_f64() * 1e6,
+                    s.iterations,
+                    d.update_ns as f64 * 1e-3,
+                    d.solve_ns as f64 * 1e-3,
+                    d.raw_status
+                );
+            }
             let acc = ocp_accepted(p, s.status, &s.x, xr);
             let x = s.x.clone();
             (s, acc, x)
         };
         times.push(dt.as_secs_f64() * 1e6);
         iters.push(s.iterations);
-        if let (true, Some(st)) = (block_stats, ws.daqp_rs_stats()) {
+        let st_opt = ws
+            .daqp_rs_stats()
+            .or_else(|| ws.daqp_ocp().map(|o| o.stats()));
+        if let (true, Some(st)) = (block_stats, st_opt) {
             agg[0] += st.iterations as f64;
             agg[1] += st.block_iterations as f64;
             agg[2] += st.block_changes as f64;
             agg[3] += f64::from(u8::from(st.block_fallback));
             agg[4] += (st.scans + st.gram_scans) as f64;
-            agg[5] += ws.daqp_rs_active().unwrap_or(0) as f64;
+            agg[5] += ws
+                .daqp_rs_active()
+                .or_else(|| ws.daqp_ocp().map(|o| o.ldp.working_set().len()))
+                .unwrap_or(0) as f64;
             agg[9] += st.gram_scans as f64;
             agg[10] += st.gram_misses as f64;
             if let Some(d) = &s.diagnostics {
@@ -798,6 +824,7 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
             agg[8] / k
         );
     }
+    let ticks = times.clone();
     times.sort_by(f64::total_cmp);
     iters.sort();
     let label = if !sc.ocp.is_empty() && solver.0 == "daqp" && cfg!(feature = "daqp_multistage") {
@@ -817,6 +844,7 @@ fn run(sc: &Scenario, solver: (&'static str, QpSolver), refs: &[DVector<f64>], w
         max_us: *times.last().unwrap(),
         med_iter: iters[iters.len() / 2],
         max_dx,
+        ticks,
     }
 }
 
@@ -920,7 +948,32 @@ fn main() {
                 if warm && !sc.warm {
                     continue;
                 }
-                let r = run(sc, s, &refs, warm);
+                // BENCH_REPEAT=k: run k times, keep the run with the
+                // smallest median (the quietest, on a shared machine).
+                let reps: usize = std::env::var("BENCH_REPEAT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                // BENCH_REPEAT=k: run the sequence k times (each from a
+                // fresh workspace, so the same path) and keep the smallest
+                // time of every solve, which filters out the noise of a
+                // shared machine.
+                let mut r = run(sc, s, &refs, warm);
+                for _ in 1..reps {
+                    let r2 = run(sc, s, &refs, warm);
+                    if r2.ticks.len() == r.ticks.len() {
+                        for (a, b) in r.ticks.iter_mut().zip(&r2.ticks) {
+                            *a = a.min(*b);
+                        }
+                    }
+                }
+                if reps > 1 {
+                    let mut t = r.ticks.clone();
+                    t.sort_by(f64::total_cmp);
+                    r.med_us = pct(&t, 0.5);
+                    r.p99_us = pct(&t, 0.99);
+                    r.max_us = *t.last().unwrap();
+                }
                 println!(
                     "| {} | {}/{}/{} | {} | {} | {}/{} | {:.1} | {:.1} | {:.1} | {} | {:.1e} |",
                     r.scenario,

@@ -259,6 +259,7 @@ pub struct QpWorkspace {
     ipm_z: Option<DVector<f64>>,
     ipm_y: Option<DVector<f64>>,
     daqp_rs: Option<Box<DaqpRsState>>,
+    daqp_ocp: Option<Box<crate::daqp_ocp::DaqpOcp>>,
     matrices_fixed: bool,
     stage_shift: Option<StageShift>,
     #[cfg(any(
@@ -362,6 +363,7 @@ impl QpWorkspace {
         self.ipm_z = None;
         self.ipm_y = None;
         self.daqp_rs = None;
+        self.daqp_ocp = None;
         self.matrices_fixed = false;
         self.stage_shift = None;
         #[cfg(any(
@@ -1598,6 +1600,14 @@ impl QpWorkspace {
     /// horizon that moved by one stage. Other backends ignore it.
     pub fn set_stage_shift(&mut self, layout: Option<StageShift>) {
         self.stage_shift = layout;
+    }
+    /// The structured (Riccati) DAQP-port solver of `ocp::solve_ocp_warm`
+    /// with [`QpSolver::DaqpRs`] / [`QpSolver::DaqpRsBlock`], if any.
+    pub fn daqp_ocp(&self) -> Option<&crate::daqp_ocp::DaqpOcp> {
+        self.daqp_ocp.as_deref()
+    }
+    pub(crate) fn daqp_ocp_mut(&mut self) -> &mut Option<Box<crate::daqp_ocp::DaqpOcp>> {
+        &mut self.daqp_ocp
     }
     /// Size of the working set after the latest solve of the DAQP port.
     pub fn daqp_rs_active(&self) -> Option<usize> {
