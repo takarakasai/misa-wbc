@@ -38,5 +38,5 @@ cmake --install "$root/blasfeo/build"
 cmake -S "$root/hpipm" -B "$root/hpipm/build" -DCMAKE_BUILD_TYPE=Release -DTARGET=GENERIC -DBUILD_SHARED_LIBS=OFF -DBLASFEO_PATH="$root/install" -DCMAKE_INSTALL_PREFIX="$root/install"
 cmake --build "$root/hpipm/build" --parallel 2
 cmake --install "$root/hpipm/build"
-cmake -S "$root/piqp" -B "$root/piqp/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_BLASFEO=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_C_INTERFACE=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -Dblasfeo_DIR="$root/install"
+cmake -S "$root/piqp" -B "$root/piqp/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_BLASFEO=ON -DBUILD_WITH_EIGEN_MAX_ALIGN_BYTES=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_C_INTERFACE=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -Dblasfeo_DIR="$root/install"
 cmake --build "$root/piqp/build" --parallel 2
