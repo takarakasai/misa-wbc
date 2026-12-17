@@ -549,3 +549,60 @@ fn singular_hessian_hot_start_and_unbounded() {
         Err(Exit::NonConvex)
     );
 }
+
+#[test]
+fn set_working_set_starts_from_a_given_set() {
+    let (n, m) = (12, 40);
+    let (h, a, fs) = fixed_matrix_sequence(n, m, 40);
+    let (bu, bl) = (vec![1.0; m], vec![-1.0; m]);
+    let mut rng = Lcg(5);
+    for gram_cache in [true, false] {
+        let settings = Settings {
+            gram_cache,
+            ..Default::default()
+        };
+        let mut reference = Daqp::new(settings.clone());
+        let mut exact = Daqp::new(settings.clone());
+        let mut noisy = Daqp::new(settings.clone());
+        for s in [&mut reference, &mut exact, &mut noisy] {
+            s.setup(n, m, &h, &fs[0], &a, &bu, &bl).unwrap();
+        }
+        let mut solved_at_once = 0;
+        for (t, f) in fs.iter().enumerate() {
+            reference.deactivate();
+            reference.update_vectors(f, &bu, &bl).unwrap();
+            assert_eq!(reference.solve(), Exit::Optimal);
+            let x_ref = reference.x().to_vec();
+            let ids = reference.working_set().to_vec();
+            // Side of each active constraint from the primal solution.
+            let lower: Vec<bool> = ids
+                .iter()
+                .map(|&i| {
+                    let ax: f64 = (0..n).map(|j| a[i * n + j] * x_ref[j]).sum();
+                    (ax - bl[i]).abs() < (ax - bu[i]).abs()
+                })
+                .collect();
+
+            // The optimal set: nothing left to do but confirm it.
+            exact.update_vectors(f, &bu, &bl).unwrap();
+            exact.set_working_set(&ids, &lower);
+            assert_eq!(exact.solve(), Exit::Optimal, "tick {t}");
+            solved_at_once += usize::from(exact.stats().iterations <= 1);
+            // A wrong set (random members, random sides): still the optimum.
+            let wrong: Vec<usize> = (0..m).filter(|_| rng.next() > 0.6).take(n).collect();
+            let wrong_lower: Vec<bool> = wrong.iter().map(|_| rng.next() > 0.0).collect();
+            noisy.update_vectors(f, &bu, &bl).unwrap();
+            noisy.set_working_set(&wrong, &wrong_lower);
+            assert_eq!(noisy.solve(), Exit::Optimal, "tick {t}");
+            for s in [&exact, &noisy] {
+                for (p, q) in s.x().iter().zip(&x_ref) {
+                    assert!(
+                        (p - q).abs() < 1e-8,
+                        "gram {gram_cache} tick {t}: {p} vs {q}"
+                    );
+                }
+            }
+        }
+        assert_eq!(solved_at_once, fs.len(), "gram {gram_cache}");
+    }
+}
