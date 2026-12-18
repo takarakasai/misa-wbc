@@ -258,7 +258,7 @@ pub struct QpWorkspace {
     ipm_s: Option<DVector<f64>>,
     ipm_z: Option<DVector<f64>>,
     ipm_y: Option<DVector<f64>>,
-    daqp_rs: Option<Box<DaqpRsState>>,
+    daqp_rs: Option<Box<misa_qp::DenseQp>>,
     daqp_ocp: Option<Box<crate::daqp_ocp::DaqpOcp>>,
     matrices_fixed: bool,
     stage_shift: Option<StageShift>,
@@ -1509,73 +1509,16 @@ fn make_sol(
 
 // ─── DAQP port backend ──────────────────────────────────────────────────────
 
-/// Stage structure of the inequality rows of a receding-horizon QP (e.g. a
-/// condensed MPC), for the shifted warm start
-/// ([`QpWorkspace::set_stage_shift`]).
-///
-/// Inequality row `first_row + b·stages·rows_per_stage + k·rows_per_stage + j`
-/// (block `b < blocks`, stage `k < stages`, row `j < rows_per_stage`; rows
-/// are counted in `a_iq`) is the `j`-th constraint of stage `k` in block
-/// `b`. Blocks are e.g. the axes of a decoupled problem. Rows outside the
-/// staged range are left alone by the shift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StageShift {
-    pub first_row: usize,
-    pub blocks: usize,
-    pub stages: usize,
-    pub rows_per_stage: usize,
-}
+/// Stage structure of the inequality rows of a receding-horizon QP, for the
+/// shifted warm start ([`QpWorkspace::set_stage_shift`]); see
+/// [`misa_qp::StageShift`].
+pub use misa_qp::StageShift;
 
-impl StageShift {
-    /// Number of inequality rows the layout covers.
-    pub fn rows(&self) -> usize {
-        self.blocks * self.stages * self.rows_per_stage
-    }
-
-    /// Where the active inequality row `row` goes when the horizon moves
-    /// one step: stage `k` → `k − 1`; stage 0 leaves (`None` for the first
-    /// value); the last stage is also kept in place (second value).
-    fn map(&self, row: usize) -> (Option<usize>, Option<usize>) {
-        if row < self.first_row || row >= self.first_row + self.rows() || self.stages == 0 {
-            return (Some(row), None);
-        }
-        let r = row - self.first_row;
-        let per_block = self.stages * self.rows_per_stage;
-        let (b, k, j) = (
-            r / per_block,
-            (r % per_block) / self.rows_per_stage,
-            r % self.rows_per_stage,
-        );
-        let moved =
-            (k > 0).then(|| self.first_row + b * per_block + (k - 1) * self.rows_per_stage + j);
-        let kept = (k + 1 == self.stages).then_some(row);
-        (moved, kept)
-    }
-}
-
-/// [`crate::daqp_rs`] solver and the data of its latest problem, kept in a
-/// [`QpWorkspace`] for hot starts.
-#[derive(Clone, Debug, Default)]
-struct DaqpRsState {
-    solver: crate::daqp_rs::Daqp,
-    h: Vec<f64>,
-    a: Vec<f64>,
-    ae_cm: Vec<f64>,
-    ai_cm: Vec<f64>,
-    f: Vec<f64>,
-    bu: Vec<f64>,
-    bl: Vec<f64>,
-    lam: Vec<f64>,
-    shift_ids: Vec<usize>,
-    shift_lower: Vec<bool>,
-}
-
-/// Block-exchange statistics of the latest [`QpSolver::DaqpRsBlock`] solve
-/// through this workspace: (block iterations, constraints changed by them,
-/// whether the plain iterations had to take over, constraint scans).
 impl QpWorkspace {
+    /// Counters of the latest solve of the DAQP port (incl. the
+    /// block-exchange statistics of [`QpSolver::DaqpRsBlock`]).
     pub fn daqp_rs_stats(&self) -> Option<crate::daqp_rs::Stats> {
-        self.daqp_rs.as_ref().map(|s| s.solver.stats())
+        self.daqp_rs.as_ref().map(|s| s.stats())
     }
     /// Promise that `H` and the constraint matrices passed with this
     /// workspace are the same on every call from now on (only the vectors
@@ -1611,10 +1554,14 @@ impl QpWorkspace {
     }
     /// Size of the working set after the latest solve of the DAQP port.
     pub fn daqp_rs_active(&self) -> Option<usize> {
-        self.daqp_rs.as_ref().map(|s| s.solver.working_set().len())
+        self.daqp_rs
+            .as_ref()
+            .map(|s| s.solver().working_set().len())
     }
 }
 
+/// Adapter from nalgebra to [`misa_qp::DenseQp`], which does the change
+/// detection, the fixed-matrices mode and the stage shift.
 #[allow(clippy::too_many_arguments)]
 fn solve_qp_daqp_rs(
     h: &DMatrix<f64>,
@@ -1626,8 +1573,7 @@ fn solve_qp_daqp_rs(
     config: &QpConfig,
     workspace: Option<&mut QpWorkspace>,
 ) -> QpSolution {
-    use crate::daqp_rs::Exit;
-    use std::time::Instant;
+    use misa_qp::{DenseProblem, DenseQp, Exit};
     let n = h.nrows();
     let me = ae.map_or(0, |a| a.nrows());
     let mi = ai.map_or(0, |a| a.nrows());
@@ -1641,7 +1587,9 @@ fn solve_qp_daqp_rs(
         bi.map_or(0, |b| b.len()),
         "ai/bi: row counts must match"
     );
-    let m = me + mi;
+    for a in [ae, ai].into_iter().flatten() {
+        assert_eq!(a.ncols(), n, "constraint matrix: column count must match n");
+    }
     // Same contract as the native backends: invalid input and the empty
     // problem never reach the solver (or leave state behind).
     let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
@@ -1676,150 +1624,59 @@ fn solve_qp_daqp_rs(
         });
         return sol;
     }
-    let t0 = Instant::now();
-    let fixed = workspace.as_ref().is_some_and(|w| w.matrices_fixed);
-    let shift = workspace.as_ref().and_then(|w| w.stage_shift);
     static GRAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let gram_cache =
         *GRAM.get_or_init(|| std::env::var("MISA_DAQP_RS_GRAM").map_or(true, |v| v != "0"));
     let mut local;
-    let (st, persistent): (&mut DaqpRsState, bool) = match workspace {
-        Some(ws) => (ws.daqp_rs.get_or_insert_with(Default::default), true),
+    let qp: &mut DenseQp = match workspace {
+        Some(ws) => {
+            let qp = ws.daqp_rs.get_or_insert_with(Default::default);
+            qp.set_matrices_fixed(ws.matrices_fixed);
+            qp.set_stage_shift(ws.stage_shift);
+            qp
+        }
         None => {
-            local = DaqpRsState::default();
-            (&mut local, false)
+            local = DenseQp::default();
+            &mut local
         }
     };
-    st.solver.settings.primal_tol = config.feasibility_tol;
-    st.solver.settings.iter_limit = config.max_iters;
-    st.solver.settings.gram_cache = gram_cache;
-    st.solver.settings.block_patience = if config.solver == QpSolver::DaqpRsBlock {
+    let s = qp.settings_mut();
+    s.primal_tol = config.feasibility_tol;
+    s.iter_limit = config.max_iters;
+    s.gram_cache = gram_cache;
+    s.block_patience = if config.solver == QpSolver::DaqpRsBlock {
         2
     } else {
         0
     };
-    let reused = st.solver.is_ready()
-        && st.solver.n() == n
-        && st.solver.m() == m
-        && st.ae_cm.len() == me * n
-        && st.ai_cm.len() == mi * n;
-    if !reused {
-        st.a.clear();
-        st.a.resize(m * n, 0.0);
-        st.bu.resize(m, 0.0);
-        st.bl.clear();
-        st.bl.resize(m, -1e30);
-        st.lam.resize(m, 0.0);
-        st.f.resize(n, 0.0);
-    }
-    // The matrices are compared in nalgebra's (column-major) layout; only a
-    // changed one is copied into the row-major A = [Ae; Ai]. With the
-    // caller's promise that they are fixed, they are not looked at again.
-    let skip_compare = fixed && reused;
-    let mut a_changed = !reused;
-    for (src, cm, row0) in [(ae, &mut st.ae_cm, 0), (ai, &mut st.ai_cm, me)] {
-        let Some(src) = src else { continue };
-        if skip_compare {
-            continue;
-        }
-        assert_eq!(
-            src.ncols(),
-            n,
-            "constraint matrix: column count must match n"
-        );
-        if !reused || !crate::daqp_rs::same_bits(cm.as_slice(), src.as_slice()) {
-            a_changed = true;
-            cm.clear();
-            cm.extend_from_slice(src.as_slice());
-            let rows = src.nrows();
-            for j in 0..n {
-                let col = &cm[j * rows..(j + 1) * rows];
-                for (i, v) in col.iter().enumerate() {
-                    st.a[(row0 + i) * n + j] = *v;
-                }
-            }
-        }
-    }
-    if let Some(be) = be {
-        st.bu[..me].copy_from_slice(be.as_slice());
-        st.bl[..me].copy_from_slice(be.as_slice());
-    }
-    if let Some(bi) = bi {
-        st.bu[me..].copy_from_slice(bi.as_slice());
-    }
-    let h_changed =
-        !skip_compare && (!reused || !crate::daqp_rs::same_bits(st.h.as_slice(), h.as_slice()));
-    if h_changed {
-        st.h.clear();
-        st.h.extend_from_slice(h.as_slice());
-    }
-    st.f.copy_from_slice(c.as_slice());
-    let conversion_ns = t0.elapsed().as_nanos() as u64;
-    let t1 = Instant::now();
-    let res = if a_changed && !crate::daqp_rs::all_finite(&st.a) {
-        Err(Exit::NonConvex)
-    } else if !reused {
-        st.solver.setup(n, m, &st.h, &st.f, &st.a, &st.bu, &st.bl)
-    } else if h_changed || a_changed {
-        st.solver
-            .update_matrices(&st.h, &st.a)
-            .and_then(|_| st.solver.update_vectors(&st.f, &st.bu, &st.bl))
-    } else {
-        st.solver.update_vectors(&st.f, &st.bu, &st.bl)
-    };
-    // Matrices promised to stay: all of M M' is worth computing once.
-    if fixed && persistent && gram_cache && res.is_ok() {
-        st.solver.precompute_gram();
-    }
-    // Shifted warm start: move the hot-start working set one stage forward.
-    if let (Some(layout), Ok(()), true) = (shift, &res, reused) {
-        let mut ids = std::mem::take(&mut st.shift_ids);
-        let mut lower = std::mem::take(&mut st.shift_lower);
-        ids.clear();
-        lower.clear();
-        for &id in st.solver.working_set() {
-            if id < me {
-                continue; // equalities stay active anyway
-            }
-            let lo = st.solver.active_at_lower(id);
-            let (moved, kept) = layout.map(id - me);
-            for r in [moved, kept].into_iter().flatten() {
-                if r < mi {
-                    ids.push(me + r);
-                    lower.push(lo);
-                }
-            }
-        }
-        st.solver.set_working_set(&ids, &lower);
-        st.shift_ids = ids;
-        st.shift_lower = lower;
-    }
-    let update_ns = t1.elapsed().as_nanos() as u64;
-    let t2 = Instant::now();
-    let exit = match res {
-        Ok(()) => st.solver.solve(),
-        Err(e) => e,
-    };
-    let solve_ns = t2.elapsed().as_nanos() as u64;
-    let stats = st.solver.stats();
+    let empty: &[f64] = &[];
+    let exit = qp.solve(&DenseProblem {
+        n,
+        h: h.as_slice(),
+        c: c.as_slice(),
+        ae: ae.map_or(empty, |a| a.as_slice()),
+        be: be.map_or(empty, |b| b.as_slice()),
+        ai: ai.map_or(empty, |a| a.as_slice()),
+        bi: bi.map_or(empty, |b| b.as_slice()),
+    });
+    let stats = qp.stats();
+    let timing = qp.timing();
+    let reused = qp.warm_started();
     let status = match exit {
         Exit::Optimal => QpStatus::Optimal,
         Exit::IterLimit => QpStatus::MaxIterations,
         Exit::Infeasible => QpStatus::Infeasible,
         _ => QpStatus::NumericalFailure,
     };
-    let mut x = DVector::zeros(n);
-    let mut y = DVector::zeros(me);
-    let mut z = DVector::zeros(mi);
-    if exit.is_solved() {
-        x.copy_from_slice(st.solver.x());
-        st.solver.multipliers(&mut st.lam);
-        y.copy_from_slice(&st.lam[..me]);
-        z.copy_from_slice(&st.lam[me..]);
-    }
-    if persistent && status != QpStatus::Optimal {
-        *st = DaqpRsState::default();
-    }
+    let (x, y, z) = if exit.is_solved() {
+        (
+            DVector::from_column_slice(qp.x()),
+            DVector::from_column_slice(qp.lambda_eq()),
+            DVector::from_column_slice(qp.lambda_iq()),
+        )
+    } else {
+        (DVector::zeros(n), DVector::zeros(me), DVector::zeros(mi))
+    };
     let objective = 0.5 * x.dot(&(h * &x)) + c.dot(&x);
     QpSolution {
         x,
@@ -1838,10 +1695,10 @@ fn solve_qp_daqp_rs(
                 stats.block_fallback,
                 stats.scans
             ),
-            conversion_ns,
-            setup_ns: if reused { 0 } else { update_ns },
-            update_ns: if reused { update_ns } else { 0 },
-            solve_ns,
+            conversion_ns: timing.conversion_ns,
+            setup_ns: if reused { 0 } else { timing.update_ns },
+            update_ns: if reused { timing.update_ns } else { 0 },
+            solve_ns: timing.solve_ns,
             warm_start_used: reused,
         }),
     }

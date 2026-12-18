@@ -17,10 +17,12 @@
 //! dynamics library they already have (e.g. `misarta`) and pass them
 //! in. This mirrors OpenSoT's split (`iHQP` = the solver, the robot
 //! model is an external `ModelInterface`) and keeps the dependency
-//! surface to `nalgebra` (+ optional [Clarabel] for the interior-point
-//! QP backend).
+//! surface to `nalgebra` and the dependency-free [misa-qp] (the Rust
+//! DAQP port behind `QpSolver::DaqpRs*`), + optional [Clarabel] for the
+//! interior-point QP backend.
 //!
 //! [Clarabel]: https://clarabel.org
+//! [misa-qp]: https://github.com/takarakasai/misa-qp
 //!
 //! ## Layers
 //!
@@ -61,8 +63,11 @@
 //! study in the articara repo (`ref/opensot.md`).
 
 pub mod affine;
-pub mod daqp_ocp;
-pub mod daqp_rs;
+/// The DAQP port, now in the `misa-qp` crate (kept under its old path).
+pub use misa_qp::daqp as daqp_rs;
+/// The Riccati DAQP-port OCP solver, now in the `misa-qp` crate (kept under
+/// its old path).
+pub use misa_qp::ocp as daqp_ocp;
 pub mod dims;
 pub mod dynamics;
 pub mod ho_qp;
