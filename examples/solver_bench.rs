@@ -46,7 +46,9 @@
 //!   the rollout of the controls (constraint violation and objective gap
 //!   to the reference, both 1e-6), not by `qp_check`.
 //!
-//! `daqp_rs` is the crate's Rust port of DAQP's dense core and
+//! `daqp_rs` is misa-qp's Rust port of DAQP's dense core (through
+//! `misa_qp::DenseQp`, which also merges box rows given as two one-sided
+//! rows into one two-sided row) and
 //! `daqp_rs_block` the same with block exchanges; with `BLOCK_STATS=1` their
 //! iteration counters and time split are printed for the warm runs.
 //! `daqp_rs_fixed` / `daqp_rs_block_fixed` also promise fixed matrices to
@@ -381,7 +383,9 @@ fn panda_sequence(formulation: Formulation, moving: bool, ticks: usize) -> Vec<Q
         .expect("panda_joint7 in model");
     let (nv, n) = (model.nv, 7);
     let limits = tasks::JointLimitCbf {
-        q_min: DVector::from_vec(vec![-2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -0.0873, -2.9671]),
+        q_min: DVector::from_vec(vec![
+            -2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -0.0873, -2.9671,
+        ]),
         q_max: DVector::from_vec(vec![2.9671, 1.8326, 2.9671, 0.0, 2.9671, 3.8223, 2.9671]),
         v_max: DVector::from_vec(vec![2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61]),
         a_max: DVector::from_vec(vec![15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0]),
@@ -401,7 +405,11 @@ fn panda_sequence(formulation: Formulation, moving: bool, ticks: usize) -> Vec<Q
             for i in 0..n {
                 let (a, w, ph) = (0.35, 1.5 + 0.2 * i as f64, 0.7 * i as f64);
                 q[i] = PANDA_Q0[i] + if moving { a * (w * t + ph).sin() } else { 0.0 };
-                v[i] = if moving { a * w * (w * t + ph).cos() } else { 0.3 * ((i as f64) * 0.8).sin() };
+                v[i] = if moving {
+                    a * w * (w * t + ph).cos()
+                } else {
+                    0.3 * ((i as f64) * 0.8).sin()
+                };
             }
             let mass_full = misarta::crba::crba(&model, &q);
             let h_full = misarta::rnea::nonlinear_effects(&model, &q, &v);
@@ -425,14 +433,15 @@ fn panda_sequence(formulation: Formulation, moving: bool, ticks: usize) -> Vec<Q
             // EE acceleration reference: figure-eight in the plane plus a
             // wrist rotation, amplitudes chosen to hit the limits at times.
             let s = 2.0 * std::f64::consts::PI * 0.8 * t;
-            let a_ref = 2.0 * DVector::from_vec(vec![
-                4.0 * (0.5 * s).sin(),
-                3.0 * (0.7 * s).cos(),
-                6.0 * (s + 0.3).sin(),
-                7.0 * s.sin(),
-                7.0 * (2.0 * s).sin(),
-                4.0 * (0.5 * s).cos(),
-            ]);
+            let a_ref = 2.0
+                * DVector::from_vec(vec![
+                    4.0 * (0.5 * s).sin(),
+                    3.0 * (0.7 * s).cos(),
+                    6.0 * (s + 0.3).sin(),
+                    7.0 * s.sin(),
+                    7.0 * (2.0 * s).sin(),
+                    4.0 * (0.5 * s).cos(),
+                ]);
             let ee = tasks::cartesian_acceleration(d.qddot(), &j_ee, &dj_v, &a_ref);
             let posture_ref = -(&qv - &q0) * 25.0 - &vv * 10.0;
             let posture = tasks::track(d.qddot(), &posture_ref);
@@ -446,7 +455,11 @@ fn panda_sequence(formulation: Formulation, moving: bool, ticks: usize) -> Vec<Q
                 c -= w * t.a.transpose() * &t.b;
             }
             let Task { a, b, d: dm, f: fv } = hard;
-            let (ae, be) = if a.nrows() > 0 { (Some(a), Some(b)) } else { (None, None) };
+            let (ae, be) = if a.nrows() > 0 {
+                (Some(a), Some(b))
+            } else {
+                (None, None)
+            };
             Qp {
                 h,
                 c,
@@ -1009,7 +1022,10 @@ fn main() {
         ),
     ];
     // Panda arm WBC: explicit x = [q̈; τ] and τ-eliminated x = q̈.
-    for (tag, form) in [("", Formulation::Explicit), ("_acc", Formulation::AccelSpace)] {
+    for (tag, form) in [
+        ("", Formulation::Explicit),
+        ("_acc", Formulation::AccelSpace),
+    ] {
         for (kind, moving) in [("ref", false), ("full", true)] {
             scenarios.push(Scenario::qp(
                 format!("panda{tag}_{kind}"),
