@@ -566,27 +566,14 @@ fn solve_weighted(
     let status = if sol.status == QpStatus::Optimal {
         SolveStatus::Optimal
     } else {
-        SolveStatus::Degraded {
-            level: 0,
-            status: sol.status,
-        }
+        SolveStatus::Degraded { level: 0, status: sol.status }
     };
-    let x = if sol.status == QpStatus::Optimal {
-        sol.x.clone()
-    } else {
-        DVector::zeros(n)
-    };
+    let x = if sol.status == QpStatus::Optimal { sol.x.clone() } else { DVector::zeros(n) };
     let mut level_statuses = vec![sol.status];
     level_statuses.resize(levels.len(), sol.status);
     let mut level_diagnostics = vec![sol.diagnostics.clone()];
     level_diagnostics.resize(levels.len(), None);
-    Solution {
-        warm_anchor: x.clone(),
-        x,
-        status,
-        level_statuses,
-        level_diagnostics,
-    }
+    Solution { warm_anchor: x.clone(), x, status, level_statuses, level_diagnostics }
 }
 
 fn stack_rows(
@@ -616,33 +603,14 @@ mod tests {
     #[cfg(feature = "clarabel")]
     #[test]
     fn weighted_qp_trades_levels_by_weight() {
-        let l0 = Task::equality(
-            DMatrix::from_row_slice(1, 2, &[1.0, 1.0]),
-            DVector::from_vec(vec![2.0]),
-        );
-        let l1 = Task::equality(
-            DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
-            DVector::from_vec(vec![2.0]),
-        );
-        let l2 = Task::equality(
-            DMatrix::from_row_slice(1, 2, &[0.0, 1.0]),
-            DVector::from_vec(vec![2.0]),
-        );
-        let cfg = SolveConfig {
-            strategy: HqpStrategy::WeightedQp { level_ratio: 1 },
-            ..SolveConfig::default()
-        };
+        let l0 = Task::equality(DMatrix::from_row_slice(1, 2, &[1.0, 1.0]), DVector::from_vec(vec![2.0]));
+        let l1 = Task::equality(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DVector::from_vec(vec![2.0]));
+        let l2 = Task::equality(DMatrix::from_row_slice(1, 2, &[0.0, 1.0]), DVector::from_vec(vec![2.0]));
+        let cfg = SolveConfig { strategy: HqpStrategy::WeightedQp { level_ratio: 1 }, ..SolveConfig::default() };
         let sol = solve(&[l0.clone(), l1.clone(), l2.clone()], &cfg).unwrap();
         // equal weights: a = b = 1, and the hard level holds exactly.
-        assert!(
-            (sol.x[0] - 1.0).abs() < 1e-5 && (sol.x[1] - 1.0).abs() < 1e-5,
-            "{:?}",
-            sol.x
-        );
-        let cfg = SolveConfig {
-            strategy: HqpStrategy::WeightedQp { level_ratio: 10 },
-            ..SolveConfig::default()
-        };
+        assert!((sol.x[0] - 1.0).abs() < 1e-5 && (sol.x[1] - 1.0).abs() < 1e-5, "{:?}", sol.x);
+        let cfg = SolveConfig { strategy: HqpStrategy::WeightedQp { level_ratio: 10 }, ..SolveConfig::default() };
         let sol = solve(&[l0, l1, l2], &cfg).unwrap();
         // w1 = 1, w2 = 0.1: a = 2 - b, minimise (a-2)^2 + 0.1 (b-2)^2 -> b = 0.2/1.1
         assert!((sol.x[1] - 0.2 / 1.1).abs() < 1e-5, "{:?}", sol.x);
