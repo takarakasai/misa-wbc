@@ -44,6 +44,10 @@
 //! structure (`QpWorkspace::set_stage_shift`), so each warm solve starts
 //! from the previous working set moved one stage forward.
 //!
+//! `elastiqp_rs` is the crate's Rust port of ElastiQP (`misa_qp::elastiqp`),
+//! with the native `elastiqp` backend's contract (ℓ1-elastic inequalities,
+//! penalty `MISA_ELASTIQP_PENALTY`).
+//!
 //! `BENCH_REPEAT=k` runs every sequence k times and keeps the smallest time
 //! of each solve (filters the noise of a shared machine); `OCP_TRACE=1`
 //! prints every warm OCP solve with its diagnostics.
@@ -623,6 +627,7 @@ fn available() -> Vec<(&'static str, QpSolver)> {
         ("daqp_rs_block_fixed", QpSolver::DaqpRsBlock),
         ("daqp_rs_fixed_shift", QpSolver::DaqpRs),
         ("daqp_rs_block_fixed_shift", QpSolver::DaqpRsBlock),
+        ("elastiqp_rs", QpSolver::ElastiqpRs),
     ];
     if cfg!(feature = "clarabel") {
         v.push(("clarabel", QpSolver::Clarabel));
