@@ -120,6 +120,12 @@ pub enum QpSolver {
     /// (feature `piqp`): for QPs whose variables are ordered stage by
     /// stage, e.g. an uncondensed OCP from [`crate::ocp::to_qp`].
     PiqpMultistage,
+    /// qpSWIFT sparse primal-dual interior point (feature `qpswift`;
+    /// Pandala, Ding & Park, IEEE RA-L 2019), on the nonzeros of the dense
+    /// data. It has no warm start or update API: every solve is a full
+    /// setup. A [`QpWorkspace`] only keeps the AMD ordering of the KKT
+    /// matrix. GPL-3.0 (fetched by `native/setup.sh`, never vendored).
+    Qpswift,
     /// Rust port of DAQP's dense core ([`crate::daqp_rs`]); no native
     /// dependency. With a [`QpWorkspace`] it hot starts like
     /// [`Daqp`](QpSolver::Daqp).
@@ -278,7 +284,8 @@ pub struct QpWorkspace {
         feature = "hpipm",
         feature = "daqp",
         feature = "elastiqp",
-        feature = "piqp"
+        feature = "piqp",
+        feature = "qpswift"
     ))]
     native: NativeWorkspace,
     #[cfg(feature = "daqp_multistage")]
@@ -321,7 +328,8 @@ impl QpWorkspace {
     feature = "hpipm",
     feature = "daqp",
     feature = "elastiqp",
-    feature = "piqp"
+    feature = "piqp",
+    feature = "qpswift"
 ))]
 #[derive(Debug, Default)]
 struct NativeWorkspace {
@@ -335,7 +343,8 @@ struct NativeWorkspace {
     feature = "hpipm",
     feature = "daqp",
     feature = "elastiqp",
-    feature = "piqp"
+    feature = "piqp",
+    feature = "qpswift"
 ))]
 impl Clone for NativeWorkspace {
     fn clone(&self) -> Self {
@@ -350,7 +359,8 @@ impl Clone for NativeWorkspace {
     feature = "hpipm",
     feature = "daqp",
     feature = "elastiqp",
-    feature = "piqp"
+    feature = "piqp",
+    feature = "qpswift"
 ))]
 impl Drop for NativeWorkspace {
     fn drop(&mut self) {
@@ -383,7 +393,8 @@ impl QpWorkspace {
             feature = "hpipm",
             feature = "daqp",
             feature = "elastiqp",
-            feature = "piqp"
+            feature = "piqp",
+            feature = "qpswift"
         ))]
         {
             self.native = NativeWorkspace::default();
@@ -529,7 +540,8 @@ fn solve_qp_impl(
         | QpSolver::Elastiqp
         | QpSolver::Piqp
         | QpSolver::PiqpSparse
-        | QpSolver::PiqpMultistage => solve_qp_native(
+        | QpSolver::PiqpMultistage
+        | QpSolver::Qpswift => solve_qp_native(
             h_eff,
             c_eff,
             a_eq,
@@ -4147,7 +4159,8 @@ mod tests {
     feature = "hpipm",
     feature = "daqp",
     feature = "elastiqp",
-    feature = "piqp"
+    feature = "piqp",
+    feature = "qpswift"
 ))]
 unsafe extern "C" {
     fn misa_native_qp(
@@ -4197,6 +4210,7 @@ fn solve_qp_native(
         QpSolver::Daqp => cfg!(feature = "daqp"),
         QpSolver::Elastiqp => cfg!(feature = "elastiqp"),
         QpSolver::Piqp | QpSolver::PiqpSparse | QpSolver::PiqpMultistage => cfg!(feature = "piqp"),
+        QpSolver::Qpswift => cfg!(feature = "qpswift"),
         _ => false,
     };
     assert!(
@@ -4212,7 +4226,8 @@ fn solve_qp_native(
         feature = "hpipm",
         feature = "daqp",
         feature = "elastiqp",
-        feature = "piqp"
+        feature = "piqp",
+        feature = "qpswift"
     ))]
     {
         let n = h.nrows();
@@ -4292,6 +4307,7 @@ fn solve_qp_native(
             QpSolver::Piqp => 7,
             QpSolver::PiqpSparse => 8,
             QpSolver::PiqpMultistage => 9,
+            QpSolver::Qpswift => 10,
             _ => unreachable!(),
         };
         let mut x = DVector::zeros(n);
@@ -4382,7 +4398,8 @@ fn solve_qp_native(
         feature = "hpipm",
         feature = "daqp",
         feature = "elastiqp",
-        feature = "piqp"
+        feature = "piqp",
+        feature = "qpswift"
     )))]
     {
         let _ = (h, c, ae, be, ai, bi, workspace);
@@ -4400,7 +4417,8 @@ fn solve_qp_native(
         feature = "hpipm",
         feature = "daqp",
         feature = "elastiqp",
-        feature = "piqp"
+        feature = "piqp",
+        feature = "qpswift"
     )
 ))]
 mod native_tests {
@@ -4427,8 +4445,53 @@ mod native_tests {
             QpSolver::PiqpSparse,
             QpSolver::PiqpMultistage,
         ]);
+        #[cfg(feature = "qpswift")]
+        v.push(QpSolver::Qpswift);
         v
     }
+    /// qpSWIFT stalls on an all-zero constraint row; the bridge drops such
+    /// rows (feasible iff the right side allows 0) and reports their
+    /// multipliers as 0.
+    #[cfg(feature = "qpswift")]
+    #[test]
+    fn qpswift_zero_rows() {
+        let h = DMatrix::identity(2, 2);
+        let g = DVector::from_vec(vec![-2., -2.]);
+        let ai = DMatrix::from_row_slice(3, 2, &[1., 0., 0., 0., 0., 1.]);
+        let cfg = QpConfig {
+            solver: QpSolver::Qpswift,
+            feasibility_tol: 1e-8,
+            optimality_tol: 1e-8,
+            max_iters: 100,
+            ..Default::default()
+        };
+        let ok = solve_qp(
+            &h,
+            &g,
+            None,
+            None,
+            Some(&ai),
+            Some(&DVector::from_vec(vec![1., 0.5, 1.])),
+            None,
+            &cfg,
+        );
+        assert_eq!(ok.status, QpStatus::Optimal);
+        assert!((ok.x[0] - 1.).abs() < 1e-6 && (ok.x[1] - 1.).abs() < 1e-6);
+        assert_eq!(ok.lambda_iq[1], 0.);
+        assert!((ok.lambda_iq[0] - 1.).abs() < 1e-5);
+        let bad = solve_qp(
+            &h,
+            &g,
+            None,
+            None,
+            Some(&ai),
+            Some(&DVector::from_vec(vec![1., -0.5, 1.])),
+            None,
+            &cfg,
+        );
+        assert_eq!(bad.status, QpStatus::Infeasible);
+    }
+
     #[test]
     fn native_iteration_cap_and_dependent_equalities_never_claim_bad_optimum() {
         let h = DMatrix::identity(3, 3);

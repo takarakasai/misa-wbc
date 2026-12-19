@@ -16,6 +16,7 @@ fetch hpipm https://github.com/giaf/hpipm.git bad1123a96136fce3cdd8bbcbe24b853d0
 fetch daqp https://github.com/darnstrom/daqp.git 08b456a40387969999c977dc51a6b4cbf4569deb # v0.12.1
 fetch elastiqp https://github.com/StanfordASL/elastiqp.git e1ad2a6200414f7fd2c147e96880b8f48b59dd1a # v0.2.1
 fetch piqp https://github.com/PREDICT-EPFL/piqp.git 27bfe3a9aa98c6a281ccd43f8745cc7c7bdfb442 # v0.8.2
+fetch qpswift https://github.com/qpSWIFT/qpSWIFT.git 24608b671d0e7ecde4d14ee8530d1656d6940fd1 # GPL-3.0, built only with feature qpswift
 fetch blasfeo https://github.com/giaf/blasfeo.git 60493284741b3e4e5b0bf25155221d4b5f0b2232
 git -C "$root/osqp" submodule update --init --recursive
 mkdir -p "$root/generated/proxsuite" "$root/generated/eiquadprog"

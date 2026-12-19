@@ -47,6 +47,10 @@ struct DaqpState {
 #include <piqp/piqp.hpp>
 #include <Eigen/Sparse>
 #endif
+#ifdef MISA_QPSWIFT
+// native/qpswift_shim.c (qpSWIFT's own headers stay out of this file).
+extern "C" int misa_qpswift_solve(int n,int me,int mi,const double* h,const double* g,const double* ae,const double* be,const double* ci,const double* ui,int max_iter,double ftol,double otol,long* perm,int perm_cap,int* perm_len,double* x,double* y,double* z,int* iterations,uint64_t* setup_ns,uint64_t* solve_ns);
+#endif
 using Mat = Eigen::MatrixXd;
 using Vec = Eigen::VectorXd;
 using Clock = std::chrono::steady_clock;
@@ -74,6 +78,9 @@ struct NativeContext {
 #endif
 #ifdef MISA_DAQP
  std::unique_ptr<DaqpState> daqp;
+#endif
+#ifdef MISA_QPSWIFT
+ std::vector<long> qpswift_perm; int qpswift_perm_len=0;
 #endif
 };
 extern "C" void misa_native_free(uintptr_t context) noexcept {delete reinterpret_cast<NativeContext*>(context);}
@@ -260,6 +267,19 @@ extern "C" int misa_native_qp(int backend,int n,int me,int mi,const double* hp,c
       const auto& r=qp->result();x=r.x;y=r.y;z=r.z_u-r.z_l;*iterations=int(r.info.iter);*raw=int(status);
       if(status!=piqp::PIQP_SOLVED&&handle)st.reset();
       return status==piqp::PIQP_SOLVED?0:status==piqp::PIQP_MAX_ITER_REACHED?1:(status==piqp::PIQP_PRIMAL_INFEASIBLE||status==piqp::PIQP_DUAL_INFEASIBLE)?2:3;
+    }
+#endif
+#ifdef MISA_QPSWIFT
+    if(backend==10) {
+      // qpSWIFT sparse primal-dual IPM: no warm start, full setup per call.
+      // A workspace only keeps the AMD ordering of the KKT matrix.
+      long* perm=nullptr;int cap=0,scratch=0;int* len=&scratch;
+      if(handle){ctx->qpswift_perm.resize(size_t(n)+me+std::max(mi,1));perm=ctx->qpswift_perm.data();cap=int(ctx->qpswift_perm.size());len=&ctx->qpswift_perm_len;}
+      times[4]=0;
+      int flag=misa_qpswift_solve(n,me,mi,hp,gp,aep,bep,aip,bip,max_iter,ftol,otol,perm,cap,len,xp,yp,zp,iterations,&times[1],&times[3]);
+      *raw=flag;
+      if(flag<0)return 2;
+      return flag==0?0:flag==2?1:3;
     }
 #endif
     *raw=-999;return 3;

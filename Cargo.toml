@@ -40,6 +40,10 @@ daqp_multistage = ["daqp"]
 elastiqp = []
 # PIQP (EPFL): proximal interior point, dense / sparse / sparse multistage KKT.
 piqp = []
+# qpSWIFT (Pandala et al. 2019): sparse primal-dual interior point, no warm
+# start. GPL-3.0: fetched by native/setup.sh, never vendored; a binary built
+# with this feature is subject to the GPL, so it is not part of native-all.
+qpswift = []
 native-all = [
     "proxqp",
     "eiquadprog",

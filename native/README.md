@@ -2,7 +2,7 @@
 
 Run `bash native/setup.sh` (from this crate's root). This fetches
 fixed Git revisions (ProxSuite, Eiquadprog, qpOASES, OSQP, HPIPM, BLASFEO,
-DAQP, ElastiQP, PIQP) and builds OSQP, HPIPM, BLASFEO and PIQP beneath
+DAQP, ElastiQP, PIQP, qpSWIFT) and builds OSQP, HPIPM, BLASFEO and PIQP beneath
 `/tmp/articara-native-qp`. Override with `MISA_QP_NATIVE_ROOT` both when running
 setup and Cargo. Requires Git, CMake, a C++17 compiler and Eigen 3 headers
 (`/usr/include/eigen3`; validated with system Eigen 3.4.0). Setup does not modify system installations. Dependency
@@ -10,8 +10,8 @@ licenses remain in each checkout; deployment must retain their notices
 (including LGPL obligations for qpOASES).
 
 Features are `proxqp`, `eiquadprog`, `qpoases`, `osqp`, `hpipm`, `daqp`,
-`daqp_multistage`, `elastiqp`, `piqp`, and the aggregate
-`native-all`. No native dependency is built or linked with default features.
+`daqp_multistage`, `elastiqp`, `piqp`, `qpswift`, and the aggregate
+`native-all` (everything but `qpswift`). No native dependency is built or linked with default features.
 Example validation from the root:
 
 ```
@@ -79,3 +79,16 @@ independently optional, and selecting a backend without its feature fails with
 an explicit configuration error. `QpSolution::diagnostics` is additive; older
 internal backends leave it absent. Clarabel records its exact status, including
 `AlmostSolved`, while its legacy coarse status mapping is preserved.
+
+qpSWIFT (Pandala, Ding & Park, IEEE RA-L 2019; feature `qpswift`) is GPL-3.0:
+it is fetched by `setup.sh`, never vendored, and left out of `native-all`, so a
+build links it only when asked for; a binary that does is subject to the GPL.
+Its C sources and `native/qpswift_shim.c` are compiled by `build.rs`; the shim
+keeps qpSWIFT's generic macros out of `bridge.cpp`. qpSWIFT is a sparse
+primal-dual interior point with no update API or warm start: every solve is a
+full setup (dense to CSC, KKT assembly, AMD ordering, first factorisation). A
+workspace keeps only the AMD ordering. The shim removes all-zero constraint
+rows (qpSWIFT stalls on them; such a row is feasible iff its right side
+allows 0) and scales qpSWIFT's absolute residual tolerance by the data size
+`max(1, |c|∞, |bi|∞, |be|∞)` (otherwise QPs with large entries, e.g. a
+condensed MPC with |c| ~ 1e8, never meet an absolute 1e-7).
