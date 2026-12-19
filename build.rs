@@ -7,6 +7,7 @@ fn on(feature: &str) -> bool {
 fn main() {
     println!("cargo:rerun-if-env-changed=MISA_QP_NATIVE_ROOT");
     println!("cargo:rerun-if-changed=native/bridge.cpp");
+    println!("cargo:rerun-if-changed=native/qpswift_shim.c");
     let features = [
         "proxqp",
         "eiquadprog",
@@ -17,6 +18,7 @@ fn main() {
         "daqp_multistage",
         "elastiqp",
         "piqp",
+        "qpswift",
     ];
     if !features.iter().any(|f| on(f)) {
         return;
@@ -87,6 +89,8 @@ fn main() {
                     .define("EIGEN_MAX_ALIGN_BYTES", "64")
                     .define("PIQP_WITH_TEMPLATE_INSTANTIATION", None);
             }
+            // Plain C, compiled below; bridge.cpp only sees the shim's prototype.
+            "qpswift" => {}
             _ => unreachable!(),
         }
     }
@@ -113,6 +117,21 @@ fn main() {
             }
         }
         c.compile("misa_daqp");
+    }
+    if on("qpswift") {
+        // qpSWIFT (GPL-3.0): its sources plus the header-clean shim.
+        let mut c = cc::Build::new();
+        c.opt_level(3)
+            .warnings(false)
+            .include(root.join("qpswift/include"))
+            .file("native/qpswift_shim.c");
+        for entry in std::fs::read_dir(root.join("qpswift/src")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_some_and(|x| x == "c") {
+                c.file(p);
+            }
+        }
+        c.compile("misa_qpswift");
     }
     if on("osqp") {
         println!(

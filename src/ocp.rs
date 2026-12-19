@@ -729,6 +729,8 @@ mod tests {
         v.extend([QpSolver::DaqpRs, QpSolver::DaqpRsBlock]);
         #[cfg(feature = "piqp")]
         v.extend([QpSolver::PiqpSparse, QpSolver::PiqpMultistage]);
+        #[cfg(feature = "qpswift")]
+        v.push(QpSolver::Qpswift);
         v
     }
 

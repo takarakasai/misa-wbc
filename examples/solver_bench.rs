@@ -34,6 +34,9 @@
 //!   (`Formulation::AccelSpace`, x = q̈, n = 7, inequalities only).
 //!   `ACTIVE_STATS=1` prints how many inequalities the reference solution
 //!   has active.
+//! - `real_noslack` / `real_slack` (only with `REAL_QP=path`): QPs
+//!   recorded on a real 7-DoF arm (300 ticks each, inequalities only;
+//!   `real_slack` adds 14 L1-penalised slack variables, weight 1e7).
 //! - `rand_n{10,40,160}`: random dense strictly convex QPs (cold only),
 //!   for scaling.
 //! - `ocp_N{16,32,64}`: the same LIP-ZMP MPC **uncondensed** (state
@@ -58,6 +61,10 @@
 //! `daqp_rs_block_fixed_shift` additionally declare the MPC's stage
 //! structure (`QpWorkspace::set_stage_shift`), so each warm solve starts
 //! from the previous working set moved one stage forward.
+//!
+//! `qpswift` (feature `qpswift`, GPL-3.0, not in `native-all`) is a sparse
+//! interior point with no warm start: its warm mode only reuses the AMD
+//! ordering of the KKT matrix.
 //!
 //! `elastiqp_rs` is the crate's Rust port of ElastiQP (`misa_qp::elastiqp`),
 //! with the native `elastiqp` backend's contract (ℓ1-elastic inequalities,
@@ -292,6 +299,50 @@ fn go2_like_system(s: f64) -> (DMatrix<f64>, DVector<f64>, DMatrix<f64>, DVector
     }
     let dj_v = DVector::from_fn(NF, |i, _| 0.05 * ((i as f64) * 1.3 + s).sin());
     (mass, h, jc, dj_v)
+}
+
+/// QPs recorded on a real robot (`REAL_QP=path`, written by a converter
+/// from the recording): blocks of `<kind> n mi`, then H (column-major), c,
+/// Ai (column-major) and bi, one line each. Each kind becomes a scenario
+/// `real_<kind>` in recording order.
+fn real_qp_sequences(path: &str) -> Vec<(String, Vec<Qp>)> {
+    let text = std::fs::read_to_string(path).expect("REAL_QP: cannot read file");
+    let mut lines = text.lines();
+    let mut out: Vec<(String, Vec<Qp>)> = Vec::new();
+    let nums = |l: Option<&str>| -> Vec<f64> {
+        l.expect("REAL_QP: truncated block")
+            .split_whitespace()
+            .map(|v| v.parse().expect("REAL_QP: bad number"))
+            .collect()
+    };
+    while let Some(head) = lines.next() {
+        if head.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = head.split_whitespace().collect();
+        let (kind, n, mi): (&str, usize, usize) =
+            (f[0], f[1].parse().unwrap(), f[2].parse().unwrap());
+        let (h, c, ai, bi) = (
+            nums(lines.next()),
+            nums(lines.next()),
+            nums(lines.next()),
+            nums(lines.next()),
+        );
+        let qp = Qp {
+            h: DMatrix::from_column_slice(n, n, &h),
+            c: DVector::from_vec(c),
+            ae: None,
+            be: None,
+            ai: Some(DMatrix::from_column_slice(mi, n, &ai)),
+            bi: Some(DVector::from_vec(bi)),
+        };
+        let name = format!("real_{kind}");
+        match out.iter_mut().find(|(k, _)| *k == name) {
+            Some((_, seq)) => seq.push(qp),
+            None => out.push((name, vec![qp])),
+        }
+    }
+    out
 }
 
 fn wbc_tick(tick: usize, matrices_move: bool) -> Qp {
@@ -790,6 +841,7 @@ fn available() -> Vec<(&'static str, QpSolver)> {
             QpSolver::PiqpMultistage,
             cfg!(feature = "piqp"),
         ),
+        ("qpswift", QpSolver::Qpswift, cfg!(feature = "qpswift")),
     ] {
         if on {
             v.push((name, s));
@@ -1032,6 +1084,11 @@ fn main() {
                 panda_sequence(form, moving, 300),
                 true,
             ));
+        }
+    }
+    if let Ok(path) = std::env::var("REAL_QP") {
+        for (name, seq) in real_qp_sequences(&path) {
+            scenarios.push(Scenario::qp(name, seq, true));
         }
     }
     for nh in [16, 32, 64] {
