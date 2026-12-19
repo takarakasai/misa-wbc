@@ -9,7 +9,7 @@ description = "Whole-body control for robots: a hierarchical QP (HoQP) core with
 [dependencies]
 nalgebra = "0.34.2"
 # Dense DAQP port, its workspace and the Riccati OCP solver (QpSolver::DaqpRs*).
-misa-qp = { git = "https://github.com/takarakasai/misa-qp.git", branch = "claude/project-thread-g8hksp" }
+misa-qp = { git = "https://github.com/takarakasai/misa-qp.git" }
 clarabel = { version = "0.11.1", features = ["default"], optional = true }
 
 [dev-dependencies]
