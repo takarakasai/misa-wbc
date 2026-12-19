@@ -128,6 +128,13 @@ pub enum QpSolver {
     /// constraints enter / leave the working set per iteration, with the
     /// plain iterations as the fallback.
     DaqpRsBlock,
+    /// Rust port of ElastiQP's dual active set ([`misa_qp::elastiqp`]); no
+    /// native dependency. Same contract as [`Elastiqp`](QpSolver::Elastiqp):
+    /// ℓ1-elastic inequalities with penalty `MISA_ELASTIQP_PENALTY`
+    /// (default 1e6), `Infeasible` when a slack is left above the
+    /// feasibility tolerance. With a [`QpWorkspace`] it keeps the scaling,
+    /// the factorisation and the working set between solves.
+    ElastiqpRs,
 }
 
 // ─── Public types ───────────────────────────────────────────────────────────
@@ -259,6 +266,7 @@ pub struct QpWorkspace {
     ipm_z: Option<DVector<f64>>,
     ipm_y: Option<DVector<f64>>,
     daqp_rs: Option<Box<misa_qp::DenseQp>>,
+    elastiqp_rs: Option<Box<(misa_qp::ElastiQp, Vec<f64>)>>,
     daqp_ocp: Option<Box<crate::daqp_ocp::DaqpOcp>>,
     matrices_fixed: bool,
     stage_shift: Option<StageShift>,
@@ -363,6 +371,7 @@ impl QpWorkspace {
         self.ipm_z = None;
         self.ipm_y = None;
         self.daqp_rs = None;
+        self.elastiqp_rs = None;
         self.daqp_ocp = None;
         self.matrices_fixed = false;
         self.stage_shift = None;
@@ -531,6 +540,16 @@ fn solve_qp_impl(
             workspace.as_deref_mut(),
         ),
         QpSolver::DaqpRs | QpSolver::DaqpRsBlock => solve_qp_daqp_rs(
+            h_eff,
+            c_eff,
+            a_eq,
+            b_eq,
+            a_iq,
+            b_iq,
+            config,
+            workspace.as_deref_mut(),
+        ),
+        QpSolver::ElastiqpRs => solve_qp_elastiqp_rs(
             h_eff,
             c_eff,
             a_eq,
@@ -1699,6 +1718,163 @@ fn solve_qp_daqp_rs(
             setup_ns: if reused { 0 } else { timing.update_ns },
             update_ns: if reused { timing.update_ns } else { 0 },
             solve_ns: timing.solve_ns,
+            warm_start_used: reused,
+        }),
+    }
+}
+
+/// [`QpSolver::ElastiqpRs`]: the ElastiQP port, with the contract of the
+/// native ElastiQP backend (penalty `MISA_ELASTIQP_PENALTY`, default 1e6;
+/// `Infeasible` when a slack exceeds the feasibility tolerance).
+#[allow(clippy::too_many_arguments)]
+fn solve_qp_elastiqp_rs(
+    h: &DMatrix<f64>,
+    c: &DVector<f64>,
+    ae: Option<&DMatrix<f64>>,
+    be: Option<&DVector<f64>>,
+    ai: Option<&DMatrix<f64>>,
+    bi: Option<&DVector<f64>>,
+    config: &QpConfig,
+    workspace: Option<&mut QpWorkspace>,
+) -> QpSolution {
+    use misa_qp::DenseProblem;
+    use misa_qp::elastiqp::{ElastiQp, Status};
+    let t0 = std::time::Instant::now();
+    let n = h.nrows();
+    let me = ae.map_or(0, |a| a.nrows());
+    let mi = ai.map_or(0, |a| a.nrows());
+    assert_eq!(
+        me,
+        be.map_or(0, |b| b.len()),
+        "ae/be: row counts must match"
+    );
+    assert_eq!(
+        mi,
+        bi.map_or(0, |b| b.len()),
+        "ai/bi: row counts must match"
+    );
+    for a in [ae, ai].into_iter().flatten() {
+        assert_eq!(a.ncols(), n, "constraint matrix: column count must match n");
+    }
+    let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+    let invalid = !(config.feasibility_tol.is_finite() && config.feasibility_tol > 0.)
+        || config.max_iters == 0
+        || !finite(c.as_slice())
+        || !be.is_none_or(|b| finite(b.as_slice()))
+        || !bi.is_none_or(|b| finite(b.as_slice()));
+    if invalid || n == 0 {
+        if let Some(ws) = workspace {
+            ws.clear();
+        }
+        let feasible = !invalid
+            && be.is_none_or(|b| b.iter().all(|b| b.abs() <= config.feasibility_tol))
+            && bi.is_none_or(|b| b.iter().all(|b| *b >= -config.feasibility_tol));
+        let mut sol = fail(
+            n,
+            me,
+            mi,
+            if invalid {
+                QpStatus::NumericalFailure
+            } else if feasible {
+                QpStatus::Optimal
+            } else {
+                QpStatus::Infeasible
+            },
+        );
+        sol.diagnostics = Some(QpDiagnostics {
+            raw_status: if invalid {
+                "InvalidInput"
+            } else {
+                "EmptyProblem"
+            }
+            .into(),
+            ..Default::default()
+        });
+        return sol;
+    }
+    static PENALTY: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let penalty = *PENALTY.get_or_init(|| {
+        std::env::var("MISA_ELASTIQP_PENALTY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1e6)
+    });
+    let mut local;
+    let (qp, pen): (&mut ElastiQp, &mut Vec<f64>) = match workspace {
+        Some(ws) => {
+            let b = ws.elastiqp_rs.get_or_insert_with(Default::default);
+            (&mut b.0, &mut b.1)
+        }
+        None => {
+            local = (ElastiQp::default(), Vec::new());
+            (&mut local.0, &mut local.1)
+        }
+    };
+    if pen.len() != mi {
+        *pen = vec![penalty; mi];
+    }
+    let empty: &[f64] = &[];
+    let p = DenseProblem {
+        n,
+        h: h.as_slice(),
+        c: c.as_slice(),
+        ae: ae.map_or(empty, |a| a.as_slice()),
+        be: be.map_or(empty, |b| b.as_slice()),
+        ai: ai.map_or(empty, |a| a.as_slice()),
+        bi: bi.map_or(empty, |b| b.as_slice()),
+    };
+    let t1 = std::time::Instant::now();
+    let reused = qp.same_shape(&p);
+    if reused {
+        qp.set_h(p.h);
+        qp.set_c(p.c);
+        qp.set_ae(p.ae);
+        qp.set_be(p.be);
+        qp.set_ai(p.ai);
+        qp.set_bi(p.bi);
+    } else {
+        qp.setup(&p, pen);
+    }
+    qp.settings.eps_abs = config.feasibility_tol.min(config.optimality_tol);
+    qp.settings.eps_rel = 0.0;
+    qp.settings.max_iter = config.max_iters;
+    let t2 = std::time::Instant::now();
+    let sol = qp.solve();
+    let t3 = std::time::Instant::now();
+    let tmax = sol.t.iter().copied().fold(0.0f64, f64::max);
+    let status = match sol.status {
+        Status::Solved if tmax > config.feasibility_tol => QpStatus::Infeasible,
+        Status::Solved => QpStatus::Optimal,
+        Status::MaxIter => QpStatus::MaxIterations,
+        Status::Infeasible => QpStatus::Infeasible,
+        _ => QpStatus::NumericalFailure,
+    };
+    let x = DVector::from_column_slice(&sol.x);
+    let y = DVector::from_column_slice(&sol.y);
+    let z = DVector::from_column_slice(&sol.z);
+    let iterations = sol.iters;
+    let raw = format!(
+        "ElastiqpRs:{:?}:tmax={tmax:e}:outer={}",
+        sol.status, sol.outer_iters
+    );
+    if sol.status != Status::Solved {
+        qp.reset_warm_start();
+    }
+    let objective = 0.5 * x.dot(&(h * &x)) + c.dot(&x);
+    let ns = |a: std::time::Instant, b: std::time::Instant| (b - a).as_nanos() as u64;
+    QpSolution {
+        x,
+        objective,
+        lambda_eq: y,
+        lambda_iq: z,
+        status,
+        iterations,
+        diagnostics: Some(QpDiagnostics {
+            raw_status: raw,
+            conversion_ns: ns(t0, t1),
+            setup_ns: if reused { 0 } else { ns(t1, t2) },
+            update_ns: if reused { ns(t1, t2) } else { 0 },
+            solve_ns: ns(t2, t3),
             warm_start_used: reused,
         }),
     }
