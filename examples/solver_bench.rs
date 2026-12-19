@@ -21,6 +21,19 @@
 //!   (two axes, horizon N, 50 ms), ZMP box and CoM-velocity limits, walking
 //!   references, closed loop. `H` and the constraint matrix are constant,
 //!   the initial state and references change.
+//! - `panda_ref` / `panda_full`: Franka Panda arm WBC (real URDF through
+//!   misarta, arm joints 1-7), explicit `x = [q̈; τ]` (n = 14): equation
+//!   of motion (hard equality), torque limits and joint position /
+//!   velocity / acceleration limits (CBF) as hard inequalities (28 rows);
+//!   cost = end-effector 6-D acceleration + posture PD + torque
+//!   regulariser. The end-effector reference is aggressive enough that
+//!   limits become active on part of the ticks. `_ref`: the arm stays at
+//!   one pose (matrices constant, references drift); `_full`: the arm
+//!   moves along a joint trajectory (every matrix changes every tick).
+//!   `panda_acc_ref` / `panda_acc_full`: the same with τ eliminated
+//!   (`Formulation::AccelSpace`, x = q̈, n = 7, inequalities only).
+//!   `ACTIVE_STATS=1` prints how many inequalities the reference solution
+//!   has active.
 //! - `rand_n{10,40,160}`: random dense strictly convex QPs (cold only),
 //!   for scaling.
 //! - `ocp_N{16,32,64}`: the same LIP-ZMP MPC **uncondensed** (state
@@ -33,7 +46,9 @@
 //!   the rollout of the controls (constraint violation and objective gap
 //!   to the reference, both 1e-6), not by `qp_check`.
 //!
-//! `daqp_rs` is the crate's Rust port of DAQP's dense core and
+//! `daqp_rs` is misa-qp's Rust port of DAQP's dense core (through
+//! `misa_qp::DenseQp`, which also merges box rows given as two one-sided
+//! rows into one two-sided row) and
 //! `daqp_rs_block` the same with block exchanges; with `BLOCK_STATS=1` their
 //! iteration counters and time split are printed for the warm runs.
 //! `daqp_rs_fixed` / `daqp_rs_block_fixed` also promise fixed matrices to
@@ -331,6 +346,130 @@ fn wbc_tick(tick: usize, matrices_move: bool) -> Qp {
         ai: Some(dm),
         bi: Some(fv),
     }
+}
+
+// ─── Panda arm WBC scenario (real 7-DoF model) ──────────────────────────────
+
+/// Franka Panda torque limits (arm joints 1-7).
+const PANDA_TAU_MAX: [f64; 7] = [87.0, 87.0, 87.0, 87.0, 12.0, 12.0, 12.0];
+/// Ready pose.
+const PANDA_Q0: [f64; 7] = [0.0, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8];
+
+/// One Panda WBC tick per element: the real URDF (misarta CRBA / RNEA /
+/// Jacobian), arm joints 1-7 (fingers held at rest and dropped).
+///
+/// Hard: equation of motion (Explicit only), torque limits and joint
+/// position / velocity / acceleration limits (exponential CBF,
+/// `tasks::joint_limit_cbf`). Cost: end-effector 6-D acceleration
+/// (weight 1), joint-space posture PD (1e-2), torque regulariser (1e-4).
+/// The end-effector reference sweeps a figure-eight hard enough that the
+/// wrist torque limits and the acceleration box become active on part
+/// of the ticks.
+///
+/// `moving = false`: the arm stays at the ready pose, so `M`, `h`, `J`,
+/// `J̇v` (all matrices) are constant and only the references change.
+/// `moving = true`: the arm follows a joint trajectory, every matrix
+/// changes every tick.
+fn panda_sequence(formulation: Formulation, moving: bool, ticks: usize) -> Vec<Qp> {
+    let path = format!("{}/examples/models/panda.urdf", env!("CARGO_MANIFEST_DIR"));
+    let imported =
+        misarta_formats::urdf::import(std::path::Path::new(&path)).expect("import panda.urdf");
+    let (model, _vis, _col) =
+        misarta::native::build_model(&imported.file).expect("build panda model");
+    let ee_idx = model
+        .joints
+        .iter()
+        .position(|j| j.name == "panda_joint7")
+        .expect("panda_joint7 in model");
+    let (nv, n) = (model.nv, 7);
+    let limits = tasks::JointLimitCbf {
+        q_min: DVector::from_vec(vec![
+            -2.9671, -1.8326, -2.9671, -3.1416, -2.9671, -0.0873, -2.9671,
+        ]),
+        q_max: DVector::from_vec(vec![2.9671, 1.8326, 2.9671, 0.0, 2.9671, 3.8223, 2.9671]),
+        v_max: DVector::from_vec(vec![2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61]),
+        a_max: DVector::from_vec(vec![15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0]),
+        alpha1: DVector::from_element(n, 10.0),
+        alpha2: DVector::from_element(n, 10.0),
+        alpha3: DVector::from_element(n, 20.0),
+    };
+    let tau_max = DVector::from_row_slice(&PANDA_TAU_MAX);
+    let q0 = DVector::from_row_slice(&PANDA_Q0);
+    let dt = 0.01; // 100 Hz trajectory sampling (sequence spans ticks·dt s)
+
+    (0..ticks)
+        .map(|k| {
+            let t = k as f64 * dt;
+            // Joint trajectory: q0 + A sin(ω t + φ_i)
+            let (mut q, mut v) = (vec![0.0; model.nq], vec![0.0; nv]);
+            for i in 0..n {
+                let (a, w, ph) = (0.35, 1.5 + 0.2 * i as f64, 0.7 * i as f64);
+                q[i] = PANDA_Q0[i] + if moving { a * (w * t + ph).sin() } else { 0.0 };
+                v[i] = if moving {
+                    a * w * (w * t + ph).cos()
+                } else {
+                    0.3 * ((i as f64) * 0.8).sin()
+                };
+            }
+            let mass_full = misarta::crba::crba(&model, &q);
+            let h_full = misarta::rnea::nonlinear_effects(&model, &q, &v);
+            let j_full = misarta::jacobian::compute_joint_jacobian(&model, &q, ee_idx);
+            let dj_v6 = misarta::jacobian::compute_jacobian_dot_times_v(&model, &q, &v, ee_idx);
+            let mass = mass_full.view((0, 0), (n, n)).into_owned();
+            let h_dyn = DVector::from_fn(n, |i, _| h_full[i]);
+            let j_ee = j_full.view((0, 0), (6, n)).into_owned();
+            let dj_v = DVector::from_column_slice(dj_v6.as_slice());
+            let qv = DVector::from_fn(n, |i, _| q[i]);
+            let vv = DVector::from_fn(n, |i, _| v[i]);
+
+            let jc = DMatrix::<f64>::zeros(0, n);
+            let d = Dynamics::new(formulation, &mass, &h_dyn, &jc, n);
+            let mut hard = tasks::box_bound(d.tau(), &tau_max)
+                + tasks::joint_limit_cbf(d.qddot(), &qv, &vv, &limits);
+            if let Some(eom) = d.dynamics_task() {
+                hard = eom + hard;
+            }
+
+            // EE acceleration reference: figure-eight in the plane plus a
+            // wrist rotation, amplitudes chosen to hit the limits at times.
+            let s = 2.0 * std::f64::consts::PI * 0.8 * t;
+            let a_ref = 2.0
+                * DVector::from_vec(vec![
+                    4.0 * (0.5 * s).sin(),
+                    3.0 * (0.7 * s).cos(),
+                    6.0 * (s + 0.3).sin(),
+                    7.0 * s.sin(),
+                    7.0 * (2.0 * s).sin(),
+                    4.0 * (0.5 * s).cos(),
+                ]);
+            let ee = tasks::cartesian_acceleration(d.qddot(), &j_ee, &dj_v, &a_ref);
+            let posture_ref = -(&qv - &q0) * 25.0 - &vv * 10.0;
+            let posture = tasks::track(d.qddot(), &posture_ref);
+            let treg = tasks::track(d.tau(), &DVector::zeros(n));
+
+            let nx = d.layout().n_decision();
+            let mut h = DMatrix::<f64>::identity(nx, nx) * 1e-6;
+            let mut c = DVector::zeros(nx);
+            for (t, w) in [(&ee, 1.0), (&posture, 1e-2), (&treg, 1e-4)] {
+                h += w * t.a.transpose() * &t.a;
+                c -= w * t.a.transpose() * &t.b;
+            }
+            let Task { a, b, d: dm, f: fv } = hard;
+            let (ae, be) = if a.nrows() > 0 {
+                (Some(a), Some(b))
+            } else {
+                (None, None)
+            };
+            Qp {
+                h,
+                c,
+                ae,
+                be,
+                ai: Some(dm),
+                bi: Some(fv),
+            }
+        })
+        .collect()
 }
 
 // ─── MPC scenario (condensed LIP ZMP preview) ───────────────────────────────
@@ -882,6 +1021,19 @@ fn main() {
             true,
         ),
     ];
+    // Panda arm WBC: explicit x = [q̈; τ] and τ-eliminated x = q̈.
+    for (tag, form) in [
+        ("", Formulation::Explicit),
+        ("_acc", Formulation::AccelSpace),
+    ] {
+        for (kind, moving) in [("ref", false), ("full", true)] {
+            scenarios.push(Scenario::qp(
+                format!("panda{tag}_{kind}"),
+                panda_sequence(form, moving, 300),
+                true,
+            ));
+        }
+    }
     for nh in [16, 32, 64] {
         let mut sc = Scenario::qp(format!("mpc_N{nh}"), mpc_sequence(nh, 60, reference), true);
         // rows 4·(axis·N + k) + j: two axes of N stages, 4 rows each
@@ -936,8 +1088,48 @@ fn main() {
                 .map(|p| ocp::solve_ocp(p, &ocp_ref_cfg).x)
                 .collect()
         } else {
-            sc.seq.iter().map(|q| q.solve(&ref_cfg, None).x).collect()
+            // Where the reference backend fails a problem, fall back to
+            // Clarabel (else ActiveSet) for that tick's reference solution.
+            let fb_cfg = config(if cfg!(feature = "clarabel") {
+                QpSolver::Clarabel
+            } else {
+                QpSolver::ActiveSet
+            });
+            sc.seq
+                .iter()
+                .map(|q| {
+                    let s = q.solve(&ref_cfg, None);
+                    if q.accepted(&s) {
+                        s.x
+                    } else {
+                        q.solve(&fb_cfg, None).x
+                    }
+                })
+                .collect()
         };
+        // ACTIVE_STATS=1: how many inequalities the reference solution
+        // has active (shows how hard the active-set search is).
+        if !is_ocp && std::env::var("ACTIVE_STATS").is_ok() {
+            let mut act: Vec<usize> = sc
+                .seq
+                .iter()
+                .zip(&refs)
+                .map(|(q, x)| match (&q.ai, &q.bi) {
+                    (Some(a), Some(b)) => (a * x - b).iter().filter(|r| r.abs() < 1e-6).count(),
+                    _ => 0,
+                })
+                .collect();
+            act.sort();
+            let nz = act.iter().filter(|&&a| a > 0).count();
+            eprintln!(
+                "  [{}] active inequalities: median {}, max {}, ticks with any {}/{}",
+                sc.name,
+                act[act.len() / 2],
+                act[act.len() - 1],
+                nz,
+                act.len()
+            );
+        }
         // piqp_multistage only differs on stage-ordered (OCP) problems;
         // daqp_qp is dense DAQP on the OCP's QP form.
         let mut list: Vec<(&'static str, QpSolver)> = solvers
