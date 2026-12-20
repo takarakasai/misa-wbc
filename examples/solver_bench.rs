@@ -48,6 +48,8 @@
 //!   structure; `daqp_qp` is DAQP's dense solver on that QP). Judged by
 //!   the rollout of the controls (constraint violation and objective gap
 //!   to the reference, both 1e-6), not by `qp_check`.
+//! - `ocp_ltv_N{16,32,64}`: the same OCP with a sampling time that varies
+//!   per stage and tick (±2 %), so that A and B change every call.
 //!
 //! `daqp_rs` is misa-qp's Rust port of DAQP's dense core (through
 //! `misa_qp::DenseQp`, which also merges box rows given as two one-sided
@@ -695,21 +697,30 @@ fn mpc_sequence(n_h: usize, ticks: usize, reference: QpSolver) -> Vec<Qp> {
 /// The LIP-ZMP MPC as an OCP: state [c_x, ċ_x, c_y, ċ_y], input ZMP
 /// [p_x, p_y]; stage k costs q|c_k − p_ref|² + r|u_k − p_ref|², ZMP box
 /// around the reference and CoM-velocity limits on x_k. Time-invariant
-/// matrices; the references, bounds and x_0 move.
-fn ocp_problem(n_h: usize, x0: &DVector<f64>, t: f64) -> OcpProblem {
-    let m = lip(MPC_DT);
+/// matrices; the references, bounds and x_0 move. With `ltv = Some(tick)`
+/// the sampling time of every stage varies by ±2 % from tick to tick, so
+/// A and B change every call (as in a linearised, time-varying MPC).
+fn ocp_problem(n_h: usize, x0: &DVector<f64>, t: f64, ltv: Option<usize>) -> OcpProblem {
     let (q, r) = (1.0, 1e-2);
-    let mut a = DMatrix::zeros(4, 4);
-    let mut b = DMatrix::zeros(4, 2);
-    for axis in 0..2 {
-        let o = 2 * axis;
-        for i in 0..2 {
-            for j in 0..2 {
-                a[(o + i, o + j)] = m.a[i][j];
+    let ab = |k: usize| {
+        let dt = match ltv {
+            Some(tick) => MPC_DT * (1.0 + 0.02 * ((tick * 7 + k * 3) as f64 * 0.37).sin()),
+            None => MPC_DT,
+        };
+        let m = lip(dt);
+        let mut a = DMatrix::zeros(4, 4);
+        let mut b = DMatrix::zeros(4, 2);
+        for axis in 0..2 {
+            let o = 2 * axis;
+            for i in 0..2 {
+                for j in 0..2 {
+                    a[(o + i, o + j)] = m.a[i][j];
+                }
+                b[(o + i, axis)] = m.b[i];
             }
-            b[(o + i, axis)] = m.b[i];
         }
-    }
+        (a, b)
+    };
     let q_matrix = DMatrix::from_diagonal(&DVector::from_vec(vec![q, 0., q, 0.]));
     let mut c = DMatrix::zeros(4, 4);
     c[(2, 1)] = 1.0;
@@ -720,9 +731,10 @@ fn ocp_problem(n_h: usize, x0: &DVector<f64>, t: f64) -> OcpProblem {
     let stages = (0..n_h)
         .map(|k| {
             let pref = zmp_ref(t + k as f64 * MPC_DT);
+            let (a, b) = ab(k);
             OcpStage {
-                a: a.clone(),
-                b: b.clone(),
+                a,
+                b,
                 bias: DVector::zeros(4),
                 q_matrix: q_matrix.clone(),
                 r_matrix: DMatrix::identity(2, 2) * r,
@@ -754,12 +766,12 @@ fn ocp_problem(n_h: usize, x0: &DVector<f64>, t: f64) -> OcpProblem {
 }
 
 /// Closed-loop rollout with `reference` applying u_0.
-fn ocp_sequence(n_h: usize, ticks: usize, reference: QpSolver) -> Vec<OcpProblem> {
+fn ocp_sequence(n_h: usize, ticks: usize, reference: QpSolver, ltv: bool) -> Vec<OcpProblem> {
     let cfg = config(reference);
     let mut x = DVector::zeros(4);
     let mut seq = Vec::with_capacity(ticks);
     for tick in 0..ticks {
-        let p = ocp_problem(n_h, &x, tick as f64 * MPC_DT);
+        let p = ocp_problem(n_h, &x, tick as f64 * MPC_DT, ltv.then_some(tick));
         let s = ocp::solve_ocp(&p, &cfg);
         let st = &p.stages[0];
         x = &st.a * &x + &st.b * s.x.rows(0, 2);
@@ -1114,7 +1126,16 @@ fn main() {
         scenarios.push(Scenario {
             name: format!("ocp_N{nh}"),
             seq: Vec::new(),
-            ocp: ocp_sequence(nh, 60, ocp_ref),
+            ocp: ocp_sequence(nh, 60, ocp_ref, false),
+            warm: true,
+            stages: None,
+        });
+    }
+    for nh in [16, 32, 64] {
+        scenarios.push(Scenario {
+            name: format!("ocp_ltv_N{nh}"),
+            seq: Vec::new(),
+            ocp: ocp_sequence(nh, 60, ocp_ref, true),
             warm: true,
             stages: None,
         });
